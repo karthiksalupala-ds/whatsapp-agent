@@ -400,7 +400,11 @@ export function DashboardClient() {
             <div className="flex items-center justify-between">
               <span className="text-[#64748B]">AI Engine</span>
               <span className="font-medium text-[#0F172A]">
-                {snapshot.health.aiMode === 'gemini-ai-sdk' ? 'Gemini AI' : 'Local Parser'}
+                {snapshot.health.aiMode === 'gemini-ai-sdk'
+                  ? 'Gemini AI'
+                  : snapshot.health.aiMode === 'openrouter'
+                    ? 'OpenRouter'
+                    : 'Local Parser'}
               </span>
             </div>
             <div className="flex items-center justify-between">
@@ -634,7 +638,9 @@ export function DashboardClient() {
                     <strong className="text-[#0F172A]">
                       {snapshot.health.aiMode === 'gemini-ai-sdk'
                         ? `Gemini (${snapshot.health.aiModel})`
-                        : 'Local Multilingual Parser'}
+                        : snapshot.health.aiMode === 'openrouter'
+                          ? `OpenRouter (${snapshot.health.aiModel})`
+                          : 'Local Multilingual Parser'}
                     </strong>
                   </span>
                 </div>

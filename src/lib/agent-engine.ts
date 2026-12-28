@@ -2,7 +2,7 @@ import { ToolLoopAgent, isStepCount, tool } from 'ai';
 import { createGoogle } from '@ai-sdk/google';
 import { z } from 'zod';
 import { repo } from '@/db/repository';
-import { appConfig, isGeminiConfigured } from './config';
+import { appConfig, isGeminiConfigured, isOpenRouterConfigured } from './config';
 import {
   approveOrderWorkflow,
   buildOwnerSummaryText,
@@ -442,6 +442,218 @@ async function runGeminiCustomerAgent(
   }
 }
 
+async function runOpenRouterCustomerAgent(
+  tenant: Tenant,
+  customerPhone: string,
+  customerName: string | undefined,
+  text: string,
+  input: InboundMessageInput
+): Promise<{ replyText: string; order?: InboundProcessResult['order']; ownerAlerts: ChatMessage[] } | null> {
+  if (!isOpenRouterConfigured()) return null;
+
+  try {
+    const products = await repo.listProducts(tenant.id);
+    const customer = await repo.findOrCreateCustomer(tenant.id, {
+      phone: customerPhone,
+      name: customerName,
+    });
+    const draft = await repo.getDraft(tenant.id, customerPhone);
+    const ownerAlerts: ChatMessage[] = [];
+    let createdOrder: InboundProcessResult['order'];
+
+    const systemMsg = `${tenant.systemPrompt}\n\nBusiness: ${tenant.name} (${tenant.city}). Free delivery at ${tenant.freeDeliveryMinBags}+ bags (default fee ₹${tenant.defaultDeliveryFee}).\nCurrent catalog:\n${products
+      .filter((p) => p.isActive)
+      .map(
+        (p) =>
+          `- id=${p.id} | ${p.name} (${p.unitLabel}) | Retail ₹${p.retailPrice} | Wholesale(${p.wholesaleMinQty}+) ₹${p.wholesalePrice} | Stock ${p.stockQty}`
+      )
+      .join('\n')}\nCurrent draft cart: ${JSON.stringify(draft)}.\nReply concisely like a friendly WhatsApp message (mirror user's language: Telugu, Tenglish, Hindi, or English). Use tools to quote or submit orders.`;
+
+    const userContent: Array<Record<string, unknown>> = [
+      {
+        type: 'text',
+        text: input.voiceTranscript
+          ? `[Voice note transcribed as]: ${input.voiceTranscript}`
+          : text || 'Customer sent a voice note.',
+      },
+    ];
+    if (input.audioBase64) {
+      const fmt = (input.audioMimeType || 'audio/ogg').includes('mp3')
+        ? 'mp3'
+        : (input.audioMimeType || '').includes('wav')
+          ? 'wav'
+          : 'ogg';
+      userContent.push({
+        type: 'input_audio',
+        input_audio: { data: input.audioBase64, format: fmt },
+      });
+    }
+
+    const orMessages: Array<Record<string, unknown>> = [
+      { role: 'system', content: systemMsg },
+      { role: 'user', content: input.audioBase64 ? userContent : userContent[0].text },
+    ];
+
+    const tools = [
+      {
+        type: 'function',
+        function: {
+          name: 'get_catalog',
+          description: 'Get the latest product catalog and prices',
+          parameters: { type: 'object', properties: {} },
+        },
+      },
+      {
+        type: 'function',
+        function: {
+          name: 'save_order_draft',
+          description: 'Save or update the customer cart draft',
+          parameters: {
+            type: 'object',
+            properties: {
+              items: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    productId: { type: 'string' },
+                    qty: { type: 'integer' },
+                  },
+                  required: ['productId', 'qty'],
+                },
+              },
+              deliveryArea: { type: 'string' },
+              paymentMethod: { type: 'string', enum: ['upi', 'cod'] },
+            },
+          },
+        },
+      },
+      {
+        type: 'function',
+        function: {
+          name: 'submit_order',
+          description: 'Submit the confirmed order for owner approval',
+          parameters: {
+            type: 'object',
+            properties: {
+              paymentMethod: { type: 'string', enum: ['upi', 'cod'] },
+            },
+          },
+        },
+      },
+    ];
+
+    for (let step = 0; step < 4; step++) {
+      const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${appConfig.openrouterApiKey}`,
+          'Content-Type': 'application/json',
+          'HTTP-Referer': appConfig.appUrl,
+          'X-Title': 'KaryaFlow WhatsApp Agents',
+        },
+        body: JSON.stringify({
+          model: appConfig.openrouterModel,
+          messages: orMessages,
+          tools,
+        }),
+      });
+      if (!res.ok) {
+        console.warn('[KaryaFlow] OpenRouter HTTP error:', res.status);
+        return null;
+      }
+      const data = (await res.json()) as {
+        choices?: Array<{
+          message?: {
+            role?: string;
+            content?: string | null;
+            tool_calls?: Array<{
+              id: string;
+              function: { name: string; arguments: string };
+            }>;
+          };
+        }>;
+      };
+      const assistantMsg = data.choices?.[0]?.message;
+      if (!assistantMsg) return null;
+
+      if (!assistantMsg.tool_calls || assistantMsg.tool_calls.length === 0) {
+        return {
+          replyText: (assistantMsg.content || '').trim() || 'How can I help with your order today?',
+          order: createdOrder,
+          ownerAlerts,
+        };
+      }
+
+      orMessages.push(assistantMsg);
+      for (const tc of assistantMsg.tool_calls) {
+        let args: Record<string, unknown> = {};
+        try {
+          args = JSON.parse(tc.function.arguments || '{}') as Record<string, unknown>;
+        } catch {
+          args = {};
+        }
+        let toolOutput: unknown = {};
+        if (tc.function.name === 'get_catalog') {
+          toolOutput = { products: await repo.listProducts(tenant.id) };
+        } else if (tc.function.name === 'save_order_draft') {
+          const current = await repo.getDraft(tenant.id, customerPhone);
+          const next: ConversationDraft = {
+            ...current,
+            ...(Array.isArray(args.items)
+              ? { items: args.items as ConversationDraft['items'] }
+              : {}),
+            ...(typeof args.deliveryArea === 'string' ? { deliveryArea: args.deliveryArea } : {}),
+            ...(args.paymentMethod === 'upi' || args.paymentMethod === 'cod'
+              ? { paymentMethod: args.paymentMethod }
+              : {}),
+            awaitingConfirmation: true,
+          };
+          await repo.setDraft(tenant.id, customerPhone, next);
+          const freshProducts = await repo.listProducts(tenant.id);
+          toolOutput = calculateQuote(tenant, freshProducts, next.items || []);
+        } else if (tc.function.name === 'submit_order') {
+          const current = await repo.getDraft(tenant.id, customerPhone);
+          if (!current.items || current.items.length === 0) {
+            toolOutput = { error: 'Draft cart is empty' };
+          } else {
+            const payMode: PaymentMethod =
+              args.paymentMethod === 'cod' ? 'cod' : current.paymentMethod || 'upi';
+            const submitted = await submitOrderAndAlertOwner({
+              tenant,
+              customer,
+              items: current.items,
+              paymentMethod: payMode,
+              deliveryArea: current.deliveryArea,
+              deliveryAddress: current.deliveryAddress,
+              deliveryLat: current.deliveryLat,
+              deliveryLng: current.deliveryLng,
+              sourceChannel: input.sourceChannel,
+            });
+            createdOrder = submitted.order;
+            ownerAlerts.push(submitted.ownerAlert);
+            await repo.setDraft(tenant.id, customerPhone, {});
+            toolOutput = {
+              orderNumber: submitted.order.orderNumber,
+              totalAmount: submitted.order.totalAmount,
+              status: submitted.order.status,
+            };
+          }
+        }
+        orMessages.push({
+          role: 'tool',
+          tool_call_id: tc.id,
+          content: JSON.stringify(toolOutput),
+        });
+      }
+    }
+    return null;
+  } catch (err) {
+    console.warn('[KaryaFlow] OpenRouter fallback:', err instanceof Error ? err.message : err);
+    return null;
+  }
+}
+
 export async function processInboundMessage(
   input: InboundMessageInput
 ): Promise<InboundProcessResult> {
@@ -599,29 +811,54 @@ export async function processInboundMessage(
     return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
   }
 
-  // 3. Try live Vercel AI SDK + Gemini when API key is configured
-  if (isGeminiConfigured() && input.buttonId !== 'cmd_sample_order') {
-    const aiRes = await runGeminiCustomerAgent(tenant, customer.phone, customer.name, rawText, input);
-    if (aiRes) {
-      const reply = aiRes.order
-        ? (await repo.listMessages(tenant.id, customer.phone)).slice(-1)[0]
-        : await repo.addMessage(tenant.id, {
-            phone: customer.phone,
-            role: 'agent',
-            direction: 'outbound',
-            content: aiRes.replyText,
-            messageType: 'text',
-            meta: { engine: 'gemini' },
-          });
-      await sendWhatsAppCloudMessage({ to: customer.phone, body: reply.content });
-      return {
-        latencyMs: Date.now() - started,
-        engine: 'gemini',
-        replies: [reply],
-        ownerAlerts: aiRes.ownerAlerts,
-        driverAlerts: [],
-        order: aiRes.order,
-      };
+  // 3. Try live Vercel AI SDK + Gemini, then OpenRouter when configured
+  if (input.buttonId !== 'cmd_sample_order') {
+    if (isGeminiConfigured()) {
+      const aiRes = await runGeminiCustomerAgent(tenant, customer.phone, customer.name, rawText, input);
+      if (aiRes) {
+        const reply = aiRes.order
+          ? (await repo.listMessages(tenant.id, customer.phone)).slice(-1)[0]
+          : await repo.addMessage(tenant.id, {
+              phone: customer.phone,
+              role: 'agent',
+              direction: 'outbound',
+              content: aiRes.replyText,
+              messageType: 'text',
+              meta: { engine: 'gemini' },
+            });
+        await sendWhatsAppCloudMessage({ to: customer.phone, body: reply.content });
+        return {
+          latencyMs: Date.now() - started,
+          engine: 'gemini',
+          replies: [reply],
+          ownerAlerts: aiRes.ownerAlerts,
+          driverAlerts: [],
+          order: aiRes.order,
+        };
+      }
+    } else if (isOpenRouterConfigured()) {
+      const orRes = await runOpenRouterCustomerAgent(tenant, customer.phone, customer.name, rawText, input);
+      if (orRes) {
+        const reply = orRes.order
+          ? (await repo.listMessages(tenant.id, customer.phone)).slice(-1)[0]
+          : await repo.addMessage(tenant.id, {
+              phone: customer.phone,
+              role: 'agent',
+              direction: 'outbound',
+              content: orRes.replyText,
+              messageType: 'text',
+              meta: { engine: 'openrouter' },
+            });
+        await sendWhatsAppCloudMessage({ to: customer.phone, body: reply.content });
+        return {
+          latencyMs: Date.now() - started,
+          engine: 'openrouter',
+          replies: [reply],
+          ownerAlerts: orRes.ownerAlerts,
+          driverAlerts: [],
+          order: orRes.order,
+        };
+      }
     }
   }
 

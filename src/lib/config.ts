@@ -10,6 +10,8 @@ export const appConfig = {
     ''
   ).trim(),
   geminiModel: (process.env.GEMINI_MODEL || 'gemini-2.5-flash').trim(),
+  openrouterApiKey: (process.env.OPENROUTER_API_KEY || '').trim(),
+  openrouterModel: (process.env.OPENROUTER_MODEL || 'google/gemini-2.5-flash').trim(),
   whatsappVerifyToken: (process.env.WHATSAPP_VERIFY_TOKEN || 'karyaflow-verify-token').trim(),
   whatsappToken: (process.env.WHATSAPP_TOKEN || '').trim(),
   whatsappPhoneNumberId: (process.env.WHATSAPP_PHONE_NUMBER_ID || '').trim(),
@@ -27,15 +29,24 @@ export function isGeminiConfigured(): boolean {
   return appConfig.geminiApiKey.length > 0;
 }
 
+export function isOpenRouterConfigured(): boolean {
+  return appConfig.openrouterApiKey.length > 0;
+}
+
 export function isWhatsAppCloudConfigured(): boolean {
   return appConfig.whatsappToken.length > 0 && appConfig.whatsappPhoneNumberId.length > 0;
 }
 
 export function getSystemHealth(): SystemHealth {
+  const aiMode = isGeminiConfigured()
+    ? 'gemini-ai-sdk'
+    : isOpenRouterConfigured()
+      ? 'openrouter'
+      : 'local-parser';
   return {
     dbMode: isSupabaseDbConfigured() ? 'supabase-postgres' : 'local-demo-store',
-    aiMode: isGeminiConfigured() ? 'gemini-ai-sdk' : 'local-parser',
-    aiModel: appConfig.geminiModel,
+    aiMode,
+    aiModel: isGeminiConfigured() ? appConfig.geminiModel : appConfig.openrouterModel,
     whatsappMode: isWhatsAppCloudConfigured() ? 'meta-cloud-api' : 'simulator-only',
     sheetsConfigured: appConfig.googleSheetsWebhookUrl.length > 0,
     passcodeProtected: appConfig.dashboardPasscode.length > 0,

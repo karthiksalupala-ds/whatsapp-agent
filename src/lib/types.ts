@@ -122,7 +122,7 @@ export interface MessageMeta {
   location?: { lat: number; lng: number; label?: string };
   orderId?: string;
   orderNumber?: string;
-  engine?: 'gemini' | 'local-engine' | 'system';
+  engine?: 'gemini' | 'openrouter' | 'local-engine' | 'system';
   transcribedFromVoice?: boolean;
   voiceDurationSec?: number;
   driverNotified?: boolean;
@@ -177,7 +177,7 @@ export interface JobLog {
 
 export interface SystemHealth {
   dbMode: 'supabase-postgres' | 'local-demo-store';
-  aiMode: 'gemini-ai-sdk' | 'local-parser';
+  aiMode: 'gemini-ai-sdk' | 'openrouter' | 'local-parser';
   aiModel: string;
   whatsappMode: 'meta-cloud-api' | 'simulator-only';
   sheetsConfigured: boolean;
@@ -227,7 +227,7 @@ export interface InboundMessageInput {
 
 export interface InboundProcessResult {
   latencyMs: number;
-  engine: 'gemini' | 'local-engine';
+  engine: 'gemini' | 'openrouter' | 'local-engine';
   replies: ChatMessage[];
   ownerAlerts: ChatMessage[];
   driverAlerts: ChatMessage[];

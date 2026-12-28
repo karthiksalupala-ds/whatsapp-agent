@@ -233,7 +233,11 @@ export function PhoneMockup({
                       {isAi && (
                         <span className="inline-flex items-center gap-0.5 rounded bg-[#14532D]/10 px-1 py-[1px] text-[9.5px] font-semibold text-[#14532D]">
                           <Sparkles className="h-2.5 w-2.5" />
-                          {msg.meta?.engine === 'gemini' ? 'Gemini AI' : 'AI'}
+                          {msg.meta?.engine === 'gemini'
+                            ? 'Gemini AI'
+                            : msg.meta?.engine === 'openrouter'
+                              ? 'OpenRouter AI'
+                              : 'AI'}
                         </span>
                       )}
                       <span suppressHydrationWarning>{formatTimeShort(msg.createdAt)}</span>
