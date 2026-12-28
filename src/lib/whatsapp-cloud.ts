@@ -63,8 +63,10 @@ export async function sendWhatsAppCloudMessage(params: {
     });
     if (!res.ok) {
       const errText = await res.text();
+      console.error(`[KaryaFlow] Meta send failed (${res.status}):`, errText);
       return { ok: false, error: `Meta API ${res.status}: ${errText}` };
     }
+    console.log(`[KaryaFlow] Meta send OK -> ${cleanTo}`);
     return { ok: true };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : 'Network error' };

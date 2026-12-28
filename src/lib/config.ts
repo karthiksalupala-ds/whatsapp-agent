@@ -9,7 +9,7 @@ export const appConfig = {
     process.env.GEMINI_API_KEY ||
     ''
   ).trim(),
-  geminiModel: (process.env.GEMINI_MODEL || 'gemini-2.5-flash').trim(),
+  geminiModel: (process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite').trim(),
   openrouterApiKey: (process.env.OPENROUTER_API_KEY || '').trim(),
   openrouterModel: (process.env.OPENROUTER_MODEL || 'google/gemini-2.5-flash').trim(),
   whatsappVerifyToken: (process.env.WHATSAPP_VERIFY_TOKEN || 'karyaflow-verify-token').trim(),

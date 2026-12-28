@@ -796,6 +796,7 @@ export async function processInboundMessage(
       messageType: 'text',
       meta: { engine: 'local-engine' },
     });
+    await sendWhatsAppCloudMessage({ to: customer.phone, body: reply.content });
     return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
   }
 
@@ -808,6 +809,7 @@ export async function processInboundMessage(
       messageType: 'text',
       meta: { engine: 'local-engine' },
     });
+    await sendWhatsAppCloudMessage({ to: customer.phone, body: reply.content });
     return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
   }
 
@@ -836,7 +838,8 @@ export async function processInboundMessage(
           order: aiRes.order,
         };
       }
-    } else if (isOpenRouterConfigured()) {
+    }
+    if (isOpenRouterConfigured()) {
       const orRes = await runOpenRouterCustomerAgent(tenant, customer.phone, customer.name, rawText, input);
       if (orRes) {
         const reply = orRes.order
@@ -888,6 +891,11 @@ export async function processInboundMessage(
           { id: 'cancel_draft', title: 'Cancel' },
         ],
       },
+    });
+    await sendWhatsAppCloudMessage({
+      to: customer.phone,
+      body: reply.content,
+      buttons: reply.meta?.buttons,
     });
     return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
   }
@@ -950,6 +958,11 @@ export async function processInboundMessage(
         buttons: [{ id: 'cmd_sample_order', title: 'Order 6 Sona 25kg' }],
       },
     });
+    await sendWhatsAppCloudMessage({
+      to: customer.phone,
+      body: reply.content,
+      buttons: reply.meta?.buttons,
+    });
     return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
   }
 
@@ -967,6 +980,11 @@ export async function processInboundMessage(
         { id: 'cmd_sample_order', title: '6 Sona 25kg' },
       ],
     },
+  });
+  await sendWhatsAppCloudMessage({
+    to: customer.phone,
+    body: reply.content,
+    buttons: reply.meta?.buttons,
   });
   return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
 }

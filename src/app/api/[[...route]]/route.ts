@@ -275,6 +275,7 @@ app.post('/webhooks/whatsapp', async (c) => {
           const contactName = value?.contacts?.[0]?.profile?.name as string | undefined;
           for (const msg of messages) {
             const fromPhone = `+${String(msg.from || '').replace(/^\+/, '')}`;
+            console.log(`[KaryaFlow] Webhook inbound (${msg.type}) from ${fromPhone.slice(0, 5)}***`);
             if (msg.type === 'text') {
               await processInboundMessage({
                 tenantId: RICE_MILL_TENANT_ID,

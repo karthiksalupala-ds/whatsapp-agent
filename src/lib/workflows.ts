@@ -192,6 +192,11 @@ export async function submitOrderAndAlertOwner(params: {
     },
   });
 
+  await sendWhatsAppCloudMessage({
+    to: params.customer.phone,
+    body: customerText,
+  });
+
   await repo.addEvent(
     params.tenant.id,
     'order_created',
