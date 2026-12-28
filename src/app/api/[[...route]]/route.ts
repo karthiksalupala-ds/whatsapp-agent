@@ -1,0 +1,340 @@
+import { Hono, type Context } from 'hono';
+import { handle } from 'hono/vercel';
+import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
+import { after } from 'next/server';
+import { z } from 'zod';
+import { repo } from '@/db/repository';
+import { appConfig, getSystemHealth } from '@/lib/config';
+import {
+  PASSCODE_COOKIE_NAME,
+  signPasscodeToken,
+  verifyAuthCookie,
+  verifyPasscodeValue,
+} from '@/lib/auth';
+import { processInboundMessage } from '@/lib/agent-engine';
+import {
+  approveOrderWorkflow,
+  dispatchOrderWorkflow,
+  markPaidWorkflow,
+  rejectOrderWorkflow,
+} from '@/lib/workflows';
+import { generateInvoicePdfBuffer } from '@/lib/invoice';
+import { buildOrdersCsv } from '@/lib/sheets-export';
+import { downloadWhatsAppMedia } from '@/lib/whatsapp-cloud';
+import { DEMO_CUSTOMER_PHONE, RICE_MILL_TENANT_ID } from '@/db/seed-data';
+
+export const runtime = 'nodejs';
+
+const app = new Hono().basePath('/api');
+
+function isAuthorized(c: Context): boolean {
+  const token = getCookie(c, PASSCODE_COOKIE_NAME);
+  return verifyAuthCookie(token);
+}
+
+// Public health check
+app.get('/health', (c) => {
+  return c.json({ ok: true, service: 'karyaflow', health: getSystemHealth() });
+});
+
+// Simple Phase 1–2 Dashboard Passcode Auth
+app.get('/auth/me', (c) => {
+  return c.json({
+    authenticated: isAuthorized(c),
+    passcodeRequired: appConfig.dashboardPasscode.length > 0,
+  });
+});
+
+app.post('/auth/login', async (c) => {
+  const body = await c.req.json().catch(() => ({}));
+  const parsed = z.object({ passcode: z.string() }).safeParse(body);
+  if (!parsed.success || !verifyPasscodeValue(parsed.data.passcode)) {
+    return c.json({ ok: false, error: 'Incorrect passcode' }, 401);
+  }
+  setCookie(c, PASSCODE_COOKIE_NAME, signPasscodeToken(appConfig.dashboardPasscode), {
+    httpOnly: true,
+    sameSite: 'Lax',
+    path: '/',
+    maxAge: 60 * 60 * 24 * 7,
+  });
+  return c.json({ ok: true });
+});
+
+app.post('/auth/logout', (c) => {
+  deleteCookie(c, PASSCODE_COOKIE_NAME, { path: '/' });
+  return c.json({ ok: true });
+});
+
+// Dashboard snapshot (passcode-protected)
+app.get('/dashboard', async (c) => {
+  if (!isAuthorized(c)) return c.json({ error: 'Unauthorized' }, 401);
+  const tenantId = c.req.query('tenantId') || RICE_MILL_TENANT_ID;
+  const customerPhone = c.req.query('customerPhone') || DEMO_CUSTOMER_PHONE;
+  const snapshot = await repo.getSnapshot(tenantId, customerPhone);
+  return c.json(snapshot);
+});
+
+// Built-in Dual Phone Simulator endpoint
+app.post('/simulate', async (c) => {
+  if (!isAuthorized(c)) return c.json({ error: 'Unauthorized' }, 401);
+  const body = await c.req.json().catch(() => ({}));
+  const schema = z.object({
+    tenantId: z.string().default(RICE_MILL_TENANT_ID),
+    fromPhone: z.string(),
+    fromName: z.string().optional(),
+    text: z.string().optional(),
+    messageType: z.enum(['text', 'voice', 'location', 'interactive']).optional(),
+    buttonId: z.string().optional(),
+    voiceTranscript: z.string().optional(),
+    voiceDurationSec: z.number().optional(),
+    location: z
+      .object({ lat: z.number(), lng: z.number(), label: z.string().optional() })
+      .optional(),
+  });
+  const parsed = schema.safeParse(body);
+  if (!parsed.success) {
+    return c.json({ error: 'Invalid simulation payload', issues: parsed.error.issues }, 400);
+  }
+  const result = await processInboundMessage({
+    ...parsed.data,
+    sourceChannel: 'simulator',
+  });
+  const snapshot = await repo.getSnapshot(parsed.data.tenantId);
+  return c.json({ ok: true, result, snapshot });
+});
+
+// Order lifecycle actions from dashboard
+app.post('/orders/:id/approve', async (c) => {
+  if (!isAuthorized(c)) return c.json({ error: 'Unauthorized' }, 401);
+  const tenantId = c.req.query('tenantId') || RICE_MILL_TENANT_ID;
+  const tenant = await repo.getTenant(tenantId);
+  if (!tenant) return c.json({ error: 'Tenant not found' }, 404);
+  const body = await c.req.json().catch(() => ({}));
+  const deliveryFee =
+    typeof body.deliveryFee === 'number' && body.deliveryFee >= 0 ? body.deliveryFee : undefined;
+  const discount =
+    typeof body.discount === 'number' && body.discount >= 0 ? body.discount : undefined;
+  const res = await approveOrderWorkflow({
+    tenant,
+    orderId: c.req.param('id'),
+    deliveryFee,
+    discount,
+  });
+  return c.json({ ok: true, order: res.order });
+});
+
+app.post('/orders/:id/reject', async (c) => {
+  if (!isAuthorized(c)) return c.json({ error: 'Unauthorized' }, 401);
+  const tenantId = c.req.query('tenantId') || RICE_MILL_TENANT_ID;
+  const tenant = await repo.getTenant(tenantId);
+  if (!tenant) return c.json({ error: 'Tenant not found' }, 404);
+  const body = await c.req.json().catch(() => ({}));
+  const res = await rejectOrderWorkflow({
+    tenant,
+    orderId: c.req.param('id'),
+    reason: typeof body.reason === 'string' ? body.reason : undefined,
+  });
+  return c.json({ ok: true, order: res.order });
+});
+
+app.post('/orders/:id/dispatch', async (c) => {
+  if (!isAuthorized(c)) return c.json({ error: 'Unauthorized' }, 401);
+  const tenantId = c.req.query('tenantId') || RICE_MILL_TENANT_ID;
+  const tenant = await repo.getTenant(tenantId);
+  if (!tenant) return c.json({ error: 'Tenant not found' }, 404);
+  const res = await dispatchOrderWorkflow({ tenant, orderId: c.req.param('id') });
+  return c.json({ ok: true, order: res.order });
+});
+
+app.post('/orders/:id/paid', async (c) => {
+  if (!isAuthorized(c)) return c.json({ error: 'Unauthorized' }, 401);
+  const tenantId = c.req.query('tenantId') || RICE_MILL_TENANT_ID;
+  const tenant = await repo.getTenant(tenantId);
+  if (!tenant) return c.json({ error: 'Tenant not found' }, 404);
+  const order = await markPaidWorkflow(tenant, c.req.param('id'));
+  return c.json({ ok: true, order });
+});
+
+// Real PDF Bill + UPI QR download/preview
+app.get('/orders/:id/invoice', async (c) => {
+  const tenantId = c.req.query('tenantId') || RICE_MILL_TENANT_ID;
+  const [tenant, order] = await Promise.all([
+    repo.getTenant(tenantId),
+    repo.getOrder(tenantId, c.req.param('id')),
+  ]);
+  if (!tenant || !order) return c.json({ error: 'Invoice not found' }, 404);
+  const pdfBuffer = await generateInvoicePdfBuffer(order, tenant);
+  return new Response(new Uint8Array(pdfBuffer), {
+    status: 200,
+    headers: {
+      'Content-Type': 'application/pdf',
+      'Content-Disposition': `inline; filename="${order.orderNumber}-bill.pdf"`,
+      'Cache-Control': 'no-store',
+    },
+  });
+});
+
+// Update product rates / stock
+app.patch('/products/:id', async (c) => {
+  if (!isAuthorized(c)) return c.json({ error: 'Unauthorized' }, 401);
+  const tenantId = c.req.query('tenantId') || RICE_MILL_TENANT_ID;
+  const body = await c.req.json().catch(() => ({}));
+  const parsed = z
+    .object({
+      retailPrice: z.number().positive().optional(),
+      wholesalePrice: z.number().positive().optional(),
+      stockQty: z.number().int().min(0).optional(),
+      isActive: z.boolean().optional(),
+    })
+    .safeParse(body);
+  if (!parsed.success) return c.json({ error: 'Invalid product patch' }, 400);
+  const updated = await repo.updateProduct(tenantId, c.req.param('id'), parsed.data);
+  if (!updated) return c.json({ error: 'Product not found' }, 404);
+  await repo.addEvent(
+    tenantId,
+    'catalog_updated',
+    `Updated ${updated.name} (${updated.unitLabel}): ₹${updated.retailPrice} / ${updated.stockQty} bags`,
+    { productId: updated.id }
+  );
+  return c.json({ ok: true, product: updated });
+});
+
+// Update tenant configuration (SaaS-ready config editor)
+app.patch('/tenants/:id', async (c) => {
+  if (!isAuthorized(c)) return c.json({ error: 'Unauthorized' }, 401);
+  const body = await c.req.json().catch(() => ({}));
+  const parsed = z
+    .object({
+      ownerName: z.string().min(1).optional(),
+      ownerPhone: z.string().min(6).optional(),
+      driverName: z.string().nullable().optional(),
+      driverPhone: z.string().nullable().optional(),
+      upiId: z.string().min(3).optional(),
+      upiName: z.string().min(1).optional(),
+      gstin: z.string().nullable().optional(),
+      freeDeliveryMinBags: z.number().int().min(0).optional(),
+      defaultDeliveryFee: z.number().int().min(0).optional(),
+      lowStockLimit: z.number().int().min(1).optional(),
+      sheetsWebhookUrl: z.string().nullable().optional(),
+    })
+    .safeParse(body);
+  if (!parsed.success) return c.json({ error: 'Invalid tenant config' }, 400);
+  const updated = await repo.updateTenant(c.req.param('id'), parsed.data);
+  if (!updated) return c.json({ error: 'Tenant not found' }, 404);
+  return c.json({ ok: true, tenant: updated });
+});
+
+// Export orders CSV (opens cleanly in Google Sheets / Excel)
+app.get('/export/orders.csv', async (c) => {
+  if (!isAuthorized(c)) return c.json({ error: 'Unauthorized' }, 401);
+  const tenantId = c.req.query('tenantId') || RICE_MILL_TENANT_ID;
+  const orders = await repo.listOrders(tenantId);
+  const csv = buildOrdersCsv(orders);
+  return new Response(csv, {
+    status: 200,
+    headers: {
+      'Content-Type': 'text/csv; charset=utf-8',
+      'Content-Disposition': `attachment; filename="${tenantId}-orders.csv"`,
+    },
+  });
+});
+
+// Reset demo store
+app.post('/demo/reset', async (c) => {
+  if (!isAuthorized(c)) return c.json({ error: 'Unauthorized' }, 401);
+  await repo.resetDemoData();
+  const snapshot = await repo.getSnapshot(RICE_MILL_TENANT_ID);
+  return c.json({ ok: true, snapshot });
+});
+
+// Official Meta WhatsApp Cloud API webhook verification
+app.get('/webhooks/whatsapp', (c) => {
+  const mode = c.req.query('hub.mode');
+  const token = c.req.query('hub.verify_token');
+  const challenge = c.req.query('hub.challenge');
+  if (mode === 'subscribe' && token === appConfig.whatsappVerifyToken && challenge) {
+    return c.text(challenge, 200);
+  }
+  return c.text('Forbidden', 403);
+});
+
+// Official Meta WhatsApp Cloud API inbound webhook
+app.post('/webhooks/whatsapp', async (c) => {
+  const payload = await c.req.json().catch(() => null);
+  if (!payload) return c.json({ received: false }, 400);
+
+  // Acknowledge Meta immediately (<200ms) and process asynchronously with after()
+  after(async () => {
+    try {
+      const entries = Array.isArray(payload.entry) ? payload.entry : [];
+      for (const entry of entries) {
+        const changes = Array.isArray(entry.changes) ? entry.changes : [];
+        for (const change of changes) {
+          const value = change.value;
+          const messages = Array.isArray(value?.messages) ? value.messages : [];
+          const contactName = value?.contacts?.[0]?.profile?.name as string | undefined;
+          for (const msg of messages) {
+            const fromPhone = `+${String(msg.from || '').replace(/^\+/, '')}`;
+            if (msg.type === 'text') {
+              await processInboundMessage({
+                tenantId: RICE_MILL_TENANT_ID,
+                fromPhone,
+                fromName: contactName,
+                text: msg.text?.body || '',
+                messageType: 'text',
+                sourceChannel: 'whatsapp',
+              });
+            } else if (msg.type === 'interactive') {
+              const btn = msg.interactive?.button_reply;
+              if (btn) {
+                await processInboundMessage({
+                  tenantId: RICE_MILL_TENANT_ID,
+                  fromPhone,
+                  fromName: contactName,
+                  text: btn.title,
+                  buttonId: btn.id,
+                  messageType: 'interactive',
+                  sourceChannel: 'whatsapp',
+                });
+              }
+            } else if (msg.type === 'location') {
+              await processInboundMessage({
+                tenantId: RICE_MILL_TENANT_ID,
+                fromPhone,
+                fromName: contactName,
+                location: {
+                  lat: Number(msg.location?.latitude),
+                  lng: Number(msg.location?.longitude),
+                  label: msg.location?.name || msg.location?.address || 'Shared Pin',
+                },
+                messageType: 'location',
+                sourceChannel: 'whatsapp',
+              });
+            } else if (msg.type === 'audio' && msg.audio?.id) {
+              const media = await downloadWhatsAppMedia(msg.audio.id);
+              await processInboundMessage({
+                tenantId: RICE_MILL_TENANT_ID,
+                fromPhone,
+                fromName: contactName,
+                audioBase64: media?.base64,
+                audioMimeType: media?.mimeType,
+                text: media ? 'Voice note received' : 'Voice note (media unavailable)',
+                messageType: 'voice',
+                sourceChannel: 'whatsapp',
+              });
+            }
+          }
+        }
+      }
+    } catch (err) {
+      console.error('[KaryaFlow] Meta webhook async error:', err);
+    }
+  });
+
+  return c.json({ ok: true });
+});
+
+export const GET = handle(app);
+export const POST = handle(app);
+export const PATCH = handle(app);
+export const DELETE = handle(app);

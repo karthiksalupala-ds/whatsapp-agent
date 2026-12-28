@@ -1,0 +1,43 @@
+import type { SystemHealth } from './types';
+
+export const appConfig = {
+  appUrl: (process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3000').replace(/\/$/, ''),
+  dashboardPasscode: (process.env.DASHBOARD_PASSCODE || 'demo123').trim(),
+  databaseUrl: (process.env.DATABASE_URL || '').trim(),
+  geminiApiKey: (
+    process.env.GOOGLE_GENERATIVE_AI_API_KEY ||
+    process.env.GEMINI_API_KEY ||
+    ''
+  ).trim(),
+  geminiModel: (process.env.GEMINI_MODEL || 'gemini-2.5-flash').trim(),
+  whatsappVerifyToken: (process.env.WHATSAPP_VERIFY_TOKEN || 'karyaflow-verify-token').trim(),
+  whatsappToken: (process.env.WHATSAPP_TOKEN || '').trim(),
+  whatsappPhoneNumberId: (process.env.WHATSAPP_PHONE_NUMBER_ID || '').trim(),
+  whatsappApiVersion: (process.env.WHATSAPP_API_VERSION || 'v22.0').trim(),
+  whatsappAppSecret: (process.env.WHATSAPP_APP_SECRET || '').trim(),
+  googleSheetsWebhookUrl: (process.env.GOOGLE_SHEETS_WEBHOOK_URL || '').trim(),
+  defaultTenantId: 'sri-laxmi-rice-mill',
+};
+
+export function isSupabaseDbConfigured(): boolean {
+  return appConfig.databaseUrl.startsWith('postgres');
+}
+
+export function isGeminiConfigured(): boolean {
+  return appConfig.geminiApiKey.length > 0;
+}
+
+export function isWhatsAppCloudConfigured(): boolean {
+  return appConfig.whatsappToken.length > 0 && appConfig.whatsappPhoneNumberId.length > 0;
+}
+
+export function getSystemHealth(): SystemHealth {
+  return {
+    dbMode: isSupabaseDbConfigured() ? 'supabase-postgres' : 'local-demo-store',
+    aiMode: isGeminiConfigured() ? 'gemini-ai-sdk' : 'local-parser',
+    aiModel: appConfig.geminiModel,
+    whatsappMode: isWhatsAppCloudConfigured() ? 'meta-cloud-api' : 'simulator-only',
+    sheetsConfigured: appConfig.googleSheetsWebhookUrl.length > 0,
+    passcodeProtected: appConfig.dashboardPasscode.length > 0,
+  };
+}

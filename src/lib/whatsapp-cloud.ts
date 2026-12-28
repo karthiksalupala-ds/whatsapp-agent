@@ -1,0 +1,100 @@
+import { appConfig, isWhatsAppCloudConfigured } from './config';
+import type { InteractiveButton } from './types';
+
+export async function sendWhatsAppCloudMessage(params: {
+  to: string;
+  body: string;
+  buttons?: InteractiveButton[];
+  documentUrl?: string;
+  documentFilename?: string;
+}): Promise<{ ok: boolean; skipped?: boolean; error?: string }> {
+  if (!isWhatsAppCloudConfigured()) {
+    return { ok: false, skipped: true };
+  }
+
+  const endpoint = `https://graph.facebook.com/${appConfig.whatsappApiVersion}/${appConfig.whatsappPhoneNumberId}/messages`;
+  const cleanTo = params.to.replace(/[^\d]/g, '');
+
+  let payload: Record<string, unknown>;
+  if (params.documentUrl) {
+    payload = {
+      messaging_product: 'whatsapp',
+      to: cleanTo,
+      type: 'document',
+      document: {
+        link: params.documentUrl,
+        filename: params.documentFilename || 'invoice.pdf',
+        caption: params.body,
+      },
+    };
+  } else if (params.buttons && params.buttons.length > 0) {
+    payload = {
+      messaging_product: 'whatsapp',
+      to: cleanTo,
+      type: 'interactive',
+      interactive: {
+        type: 'button',
+        body: { text: params.body.slice(0, 1024) },
+        action: {
+          buttons: params.buttons.slice(0, 3).map((b) => ({
+            type: 'reply',
+            reply: { id: b.id, title: b.title.slice(0, 20) },
+          })),
+        },
+      },
+    };
+  } else {
+    payload = {
+      messaging_product: 'whatsapp',
+      to: cleanTo,
+      type: 'text',
+      text: { body: params.body.slice(0, 4096) },
+    };
+  }
+
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${appConfig.whatsappToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      const errText = await res.text();
+      return { ok: false, error: `Meta API ${res.status}: ${errText}` };
+    }
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Network error' };
+  }
+}
+
+export async function downloadWhatsAppMedia(mediaId: string): Promise<{
+  base64: string;
+  mimeType: string;
+} | null> {
+  if (!isWhatsAppCloudConfigured()) return null;
+  try {
+    const metaRes = await fetch(
+      `https://graph.facebook.com/${appConfig.whatsappApiVersion}/${mediaId}`,
+      { headers: { Authorization: `Bearer ${appConfig.whatsappToken}` } }
+    );
+    if (!metaRes.ok) return null;
+    const meta = (await metaRes.json()) as { url?: string; mime_type?: string };
+    if (!meta.url) return null;
+
+    const binRes = await fetch(meta.url, {
+      headers: { Authorization: `Bearer ${appConfig.whatsappToken}` },
+    });
+    if (!binRes.ok) return null;
+    const arr = await binRes.arrayBuffer();
+    return {
+      base64: Buffer.from(arr).toString('base64'),
+      mimeType: meta.mime_type || 'audio/ogg',
+    };
+  } catch {
+    return null;
+  }
+}
