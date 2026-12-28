@@ -1,6 +1,16 @@
 import { appConfig, isWhatsAppCloudConfigured } from './config';
 import type { InteractiveButton } from './types';
 
+const DEMO_FAKE_PHONES = new Set([
+  '919848011223',
+  '919900055441',
+  '919701122334',
+  '919849055661',
+  '919000123456',
+  '919866009911',
+  '919866009922',
+]);
+
 export async function sendWhatsAppCloudMessage(params: {
   to: string;
   body: string;
@@ -14,6 +24,11 @@ export async function sendWhatsAppCloudMessage(params: {
 
   const endpoint = `https://graph.facebook.com/${appConfig.whatsappApiVersion}/${appConfig.whatsappPhoneNumberId}/messages`;
   const cleanTo = params.to.replace(/[^\d]/g, '');
+
+  // Never send demo simulator seed phone numbers to the live Meta Cloud API
+  if (DEMO_FAKE_PHONES.has(cleanTo)) {
+    return { ok: false, skipped: true };
+  }
 
   let payload: Record<string, unknown>;
   if (params.documentUrl) {
