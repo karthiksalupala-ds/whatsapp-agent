@@ -1,5 +1,5 @@
 {
-  "name": "karyaflow-whatsapp-agents",
+  "name": "whatsapp-agents",
   "version": "0.2.0",
   "private": true,
   "description": "KaryaFlow — Multi-Tenant WhatsApp Agents Platform (Phase 1 & 2: Rice Mill Pilot + SaaS-Ready Engine)",
