@@ -357,14 +357,21 @@ async function runGeminiCustomerAgent(
 
     const agent = new ToolLoopAgent({
       model: google(appConfig.geminiModel),
-      stopWhen: isStepCount(5),
-      instructions: `${tenant.systemPrompt}\n\nBusiness: ${tenant.name} (${tenant.city}). Free delivery at ${tenant.freeDeliveryMinBags}+ bags (default fee ₹${tenant.defaultDeliveryFee}).\nCurrent catalog:\n${products
+      stopWhen: isStepCount(3),
+      providerOptions: {
+        google: {
+          thinkingConfig: {
+            thinkingBudget: 0,
+          },
+        },
+      },
+      instructions: `${tenant.systemPrompt}\n\nBusiness: ${tenant.name} (${tenant.city}). Free delivery at ${tenant.freeDeliveryMinBags}+ bags (default fee ₹${tenant.defaultDeliveryFee}).\nCurrent catalog (ALREADY UP TO DATE — do NOT call any tool just to read prices/rates!):\n${products
         .filter((p) => p.isActive)
         .map(
           (p) =>
             `- id=${p.id} | ${p.name} (${p.unitLabel}) | Retail ₹${p.retailPrice} | Wholesale(${p.wholesaleMinQty}+) ₹${p.wholesalePrice} | Stock ${p.stockQty}`
         )
-        .join('\n')}\nCurrent draft cart: ${JSON.stringify(draft)}.\nReply concisely like a friendly WhatsApp message (mirror user's language: Telugu, Tenglish, Hindi, or English). Always use tools to quote or submit orders.`,
+        .join('\n')}\nCurrent draft cart: ${JSON.stringify(draft)}.\nReply concisely (2–4 short lines max, crisp WhatsApp style, mirror user's language: Telugu, Tenglish, Hindi, or English). Only call save_order_draft when the buyer wants to order specific bags, and submit_order when they confirm.`,
       tools: {
         get_catalog: tool({
           description: 'Get the latest product catalog and prices',

@@ -20,7 +20,7 @@ import {
 } from '@/lib/workflows';
 import { generateInvoicePdfBuffer } from '@/lib/invoice';
 import { buildOrdersCsv } from '@/lib/sheets-export';
-import { downloadWhatsAppMedia } from '@/lib/whatsapp-cloud';
+import { downloadWhatsAppMedia, sendWhatsAppTypingIndicator } from '@/lib/whatsapp-cloud';
 import { DEMO_CUSTOMER_PHONE, RICE_MILL_TENANT_ID } from '@/db/seed-data';
 
 export const runtime = 'nodejs';
@@ -276,8 +276,12 @@ app.post('/webhooks/whatsapp', async (c) => {
           for (const msg of messages) {
             const fromPhone = `+${String(msg.from || '').replace(/^\+/, '')}`;
             console.log(`[KaryaFlow] Webhook inbound (${msg.type}) from ${fromPhone.slice(0, 5)}***`);
+            if (typeof msg.id === 'string' && msg.id) {
+              // Fire native WhatsApp blue ticks + "typing..." indicator immediately
+              void sendWhatsAppTypingIndicator(msg.id);
+            }
             if (msg.type === 'text') {
-              await processInboundMessage({
+              const r = await processInboundMessage({
                 tenantId: RICE_MILL_TENANT_ID,
                 fromPhone,
                 fromName: contactName,
@@ -285,6 +289,7 @@ app.post('/webhooks/whatsapp', async (c) => {
                 messageType: 'text',
                 sourceChannel: 'whatsapp',
               });
+              console.log(`[KaryaFlow] Replied in ${r.latencyMs}ms via ${r.engine}`);
             } else if (msg.type === 'interactive') {
               const btn = msg.interactive?.button_reply;
               if (btn) {

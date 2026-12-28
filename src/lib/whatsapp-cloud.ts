@@ -88,6 +88,28 @@ export async function sendWhatsAppCloudMessage(params: {
   }
 }
 
+export async function sendWhatsAppTypingIndicator(messageId: string): Promise<void> {
+  if (!isWhatsAppCloudConfigured() || !messageId) return;
+  const endpoint = `https://graph.facebook.com/${appConfig.whatsappApiVersion}/${appConfig.whatsappPhoneNumberId}/messages`;
+  try {
+    await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${appConfig.whatsappToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        messaging_product: 'whatsapp',
+        status: 'read',
+        message_id: messageId,
+        typing_indicator: { type: 'text' },
+      }),
+    });
+  } catch {
+    // Non-critical UX hint
+  }
+}
+
 export async function downloadWhatsAppMedia(mediaId: string): Promise<{
   base64: string;
   mimeType: string;
