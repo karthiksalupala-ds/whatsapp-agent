@@ -37,7 +37,26 @@ export async function GET(request: Request) {
     repo.listProducts(tenantId),
   ]);
 
-  const activeProducts = products.filter((p) => p.isActive).slice(0, 6);
+  const orderScore = (p: Product) => {
+    const key = `${p.sku} ${p.name}`.toLowerCase();
+    if (key.includes('sona') && key.includes('25')) return 1;
+    if (key.includes('sona') && key.includes('50')) return 2;
+    if (key.includes('hmt') || key.includes('kolam')) return 3;
+    if (key.includes('basmati') || key.includes('bas-')) return 4;
+    if (key.includes('boiled') || key.includes('bld-')) return 5;
+    if (key.includes('brown') || key.includes('brn-')) return 6;
+    return 99;
+  };
+
+  const activeProducts = products
+    .filter((p) => p.isActive)
+    .sort((a, b) => orderScore(a) - orderScore(b))
+    .slice(0, 6);
+  const rows: Product[][] = [];
+  for (let i = 0; i < activeProducts.length; i += 2) {
+    rows.push(activeProducts.slice(i, i + 2));
+  }
+
   const imgCache = new Map<string, string>();
   for (const p of activeProducts) {
     const fn = imageFileForProduct(p);
@@ -60,11 +79,12 @@ export async function GET(request: Request) {
       <div
         style={{
           width: '1080px',
-          height: '1320px',
+          height: '1350px',
           display: 'flex',
           flexDirection: 'column',
+          justifyContent: 'space-between',
           backgroundColor: '#F7F9FC',
-          padding: '44px',
+          padding: '28px 32px',
           fontFamily: 'sans-serif',
         }}
       >
@@ -77,29 +97,30 @@ export async function GET(request: Request) {
             alignItems: 'center',
             backgroundColor: '#0F172A',
             color: '#FFFFFF',
-            borderRadius: '28px',
-            padding: '32px 40px',
-            marginBottom: '28px',
+            borderRadius: '24px',
+            padding: '22px 32px',
           }}
         >
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
             <div style={{ display: 'flex', flexDirection: 'row' }}>
               <div
                 style={{
                   display: 'flex',
                   backgroundColor: '#0E8A4D',
                   color: '#FFFFFF',
-                  padding: '6px 16px',
+                  padding: '5px 14px',
                   borderRadius: '999px',
-                  fontSize: '18px',
+                  fontSize: '16px',
                   fontWeight: 700,
                 }}
               >
                 {`LIVE RATES · ${dateLabel}`}
               </div>
             </div>
-            <div style={{ display: 'flex', fontSize: '42px', fontWeight: 700 }}>{title}</div>
-            <div style={{ display: 'flex', fontSize: '21px', color: '#CBD5E1' }}>
+            <div style={{ display: 'flex', fontSize: '38px', fontWeight: 700, lineHeight: 1.1 }}>
+              {title}
+            </div>
+            <div style={{ display: 'flex', fontSize: '19px', color: '#CBD5E1' }}>
               {`Freshly milled in Telangana · ${city} delivery`}
             </div>
           </div>
@@ -111,14 +132,14 @@ export async function GET(request: Request) {
               alignItems: 'center',
               justifyContent: 'center',
               backgroundColor: '#0E8A4D',
-              borderRadius: '20px',
-              padding: '18px 26px',
+              borderRadius: '18px',
+              padding: '14px 24px',
             }}
           >
-            <div style={{ display: 'flex', fontSize: '16px', color: '#D9FDD3', fontWeight: 700 }}>
+            <div style={{ display: 'flex', fontSize: '14px', color: '#D9FDD3', fontWeight: 700 }}>
               FREE DELIVERY
             </div>
-            <div style={{ display: 'flex', fontSize: '34px', fontWeight: 800, color: '#FFFFFF' }}>
+            <div style={{ display: 'flex', fontSize: '32px', fontWeight: 800, color: '#FFFFFF' }}>
               {`${freeMin}+ Bags`}
             </div>
           </div>
@@ -128,104 +149,83 @@ export async function GET(request: Request) {
         <div
           style={{
             display: 'flex',
-            flexDirection: 'row',
-            flexWrap: 'wrap',
-            gap: '24px',
-            justifyContent: 'space-between',
+            flexDirection: 'column',
+            gap: '18px',
           }}
         >
-          {activeProducts.map((p) => {
-            const imgUri = imgCache.get(imageFileForProduct(p)) || '';
-            const lowStock = p.stockQty <= (tenant?.lowStockLimit ?? 15);
-            return (
-              <div
-                key={p.id}
-                style={{
-                  display: 'flex',
-                  flexDirection: 'column',
-                  width: '482px',
-                  backgroundColor: '#FFFFFF',
-                  borderRadius: '24px',
-                  border: '2px solid #E5EAF0',
-                  overflow: 'hidden',
-                }}
-              >
-                <div
-                  style={{
-                    display: 'flex',
-                    position: 'relative',
-                    width: '482px',
-                    height: '206px',
-                    backgroundColor: '#EFEAE2',
-                  }}
-                >
-                  {imgUri ? (
-                    <img
-                      src={imgUri}
-                      alt={p.name}
-                      style={{ width: '482px', height: '206px', objectFit: 'cover' }}
-                    />
-                  ) : null}
+          {rows.map((row, rowIdx) => (
+            <div
+              key={`row-${rowIdx}`}
+              style={{
+                display: 'flex',
+                flexDirection: 'row',
+                justifyContent: 'space-between',
+                gap: '20px',
+              }}
+            >
+              {row.map((p) => {
+                const imgUri = imgCache.get(imageFileForProduct(p)) || '';
+                const lowStock = p.stockQty <= (tenant?.lowStockLimit ?? 15);
+                return (
                   <div
+                    key={p.id}
                     style={{
                       display: 'flex',
-                      position: 'absolute',
-                      top: '14px',
-                      left: '14px',
-                      backgroundColor: '#0F172A',
-                      color: '#FFFFFF',
-                      padding: '6px 14px',
-                      borderRadius: '999px',
-                      fontSize: '16px',
-                      fontWeight: 700,
+                      flexDirection: 'column',
+                      width: '498px',
+                      backgroundColor: '#FFFFFF',
+                      borderRadius: '22px',
+                      border: '2px solid #E5EAF0',
+                      overflow: 'hidden',
                     }}
                   >
-                    {p.unitLabel}
-                  </div>
-                  <div
-                    style={{
-                      display: 'flex',
-                      position: 'absolute',
-                      top: '14px',
-                      right: '14px',
-                      backgroundColor: lowStock ? '#FEF3C7' : '#E7F8EE',
-                      color: lowStock ? '#B45309' : '#0E8A4D',
-                      padding: '6px 14px',
-                      borderRadius: '999px',
-                      fontSize: '15px',
-                      fontWeight: 700,
-                    }}
-                  >
-                    {`${p.stockQty} left`}
-                  </div>
-                </div>
-
-                <div
-                  style={{
-                    display: 'flex',
-                    flexDirection: 'column',
-                    padding: '18px 22px 20px',
-                    gap: '8px',
-                  }}
-                >
-                  <div style={{ display: 'flex', fontSize: '23px', fontWeight: 700, color: '#0F172A' }}>
-                    {p.name}
-                  </div>
-                  <div
-                    style={{
-                      display: 'flex',
-                      flexDirection: 'row',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      marginTop: '4px',
-                    }}
-                  >
-                    <div style={{ display: 'flex', flexDirection: 'column' }}>
-                      <div style={{ display: 'flex', fontSize: '14px', color: '#64748B', fontWeight: 600 }}>
-                        RETAIL RATE
+                    <div
+                      style={{
+                        display: 'flex',
+                        position: 'relative',
+                        width: '498px',
+                        height: '196px',
+                        backgroundColor: '#EFEAE2',
+                      }}
+                    >
+                      {imgUri ? (
+                        <img
+                          src={imgUri}
+                          alt={p.name}
+                          style={{ width: '498px', height: '196px', objectFit: 'cover' }}
+                        />
+                      ) : null}
+                      <div
+                        style={{
+                          display: 'flex',
+                          position: 'absolute',
+                          top: '12px',
+                          left: '12px',
+                          backgroundColor: '#0F172A',
+                          color: '#FFFFFF',
+                          padding: '5px 13px',
+                          borderRadius: '999px',
+                          fontSize: '15px',
+                          fontWeight: 700,
+                        }}
+                      >
+                        {p.unitLabel}
                       </div>
-                      <div style={{ display: 'flex', fontSize: '29px', fontWeight: 800, color: '#0F172A' }}>
-                        {`Rs.${p.retailPrice.toLocaleString('en-IN')}`}
+                      <div
+                        style={{
+                          display: 'flex',
+                          position: 'absolute',
+                          top: '12px',
+                          right: '12px',
+                          backgroundColor: lowStock ? '#FEF3C7' : '#E7F8EE',
+                          color: lowStock ? '#B45309' : '#0E8A4D',
+                          padding: '5px 13px',
+                          borderRadius: '999px',
+                          fontSize: '14px',
+                          fontWeight: 700,
+                        }}
+                      >
+                        {`${p.stockQty} left`}
                       </div>
                     </div>
 
@@ -233,24 +233,93 @@ export async function GET(request: Request) {
                       style={{
                         display: 'flex',
                         flexDirection: 'column',
-                        alignItems: 'flex-end',
-                        backgroundColor: '#E7F8EE',
-                        padding: '8px 14px',
-                        borderRadius: '14px',
+                        padding: '14px 20px 16px',
+                        gap: '6px',
                       }}
                     >
-                      <div style={{ display: 'flex', fontSize: '13px', color: '#0E8A4D', fontWeight: 700 }}>
-                        {`WHOLESALE (${p.wholesaleMinQty}+)`}
+                      <div
+                        style={{
+                          display: 'flex',
+                          fontSize: '22px',
+                          fontWeight: 700,
+                          color: '#0F172A',
+                          lineHeight: 1.15,
+                        }}
+                      >
+                        {p.name}
                       </div>
-                      <div style={{ display: 'flex', fontSize: '26px', fontWeight: 800, color: '#0E8A4D' }}>
-                        {`Rs.${p.wholesalePrice.toLocaleString('en-IN')}`}
+                      <div
+                        style={{
+                          display: 'flex',
+                          flexDirection: 'row',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          marginTop: '2px',
+                        }}
+                      >
+                        <div style={{ display: 'flex', flexDirection: 'column' }}>
+                          <div
+                            style={{
+                              display: 'flex',
+                              fontSize: '13px',
+                              color: '#64748B',
+                              fontWeight: 600,
+                            }}
+                          >
+                            RETAIL RATE
+                          </div>
+                          <div
+                            style={{
+                              display: 'flex',
+                              fontSize: '28px',
+                              fontWeight: 800,
+                              color: '#0F172A',
+                              lineHeight: 1.15,
+                            }}
+                          >
+                            {`Rs.${p.retailPrice.toLocaleString('en-IN')}`}
+                          </div>
+                        </div>
+
+                        <div
+                          style={{
+                            display: 'flex',
+                            flexDirection: 'column',
+                            alignItems: 'flex-end',
+                            backgroundColor: '#E7F8EE',
+                            padding: '6px 13px',
+                            borderRadius: '12px',
+                          }}
+                        >
+                          <div
+                            style={{
+                              display: 'flex',
+                              fontSize: '12px',
+                              color: '#0E8A4D',
+                              fontWeight: 700,
+                            }}
+                          >
+                            {`WHOLESALE (${p.wholesaleMinQty}+)`}
+                          </div>
+                          <div
+                            style={{
+                              display: 'flex',
+                              fontSize: '24px',
+                              fontWeight: 800,
+                              color: '#0E8A4D',
+                              lineHeight: 1.15,
+                            }}
+                          >
+                            {`Rs.${p.wholesalePrice.toLocaleString('en-IN')}`}
+                          </div>
+                        </div>
                       </div>
                     </div>
                   </div>
-                </div>
-              </div>
-            );
-          })}
+                );
+              })}
+            </div>
+          ))}
         </div>
 
         {/* Footer CTA */}
@@ -260,14 +329,13 @@ export async function GET(request: Request) {
             flexDirection: 'row',
             justifyContent: 'space-between',
             alignItems: 'center',
-            marginTop: '24px',
             backgroundColor: '#FFFFFF',
-            borderRadius: '20px',
+            borderRadius: '18px',
             border: '2px solid #E5EAF0',
-            padding: '20px 30px',
+            padding: '15px 24px',
           }}
         >
-          <div style={{ display: 'flex', fontSize: '21px', fontWeight: 600, color: '#0F172A' }}>
+          <div style={{ display: 'flex', fontSize: '19px', fontWeight: 600, color: '#0F172A' }}>
             Tap Choose Rice below or send a Telugu / English voice note
           </div>
           <div
@@ -275,9 +343,9 @@ export async function GET(request: Request) {
               display: 'flex',
               backgroundColor: '#E7F8EE',
               color: '#0E8A4D',
-              padding: '8px 18px',
+              padding: '7px 16px',
               borderRadius: '999px',
-              fontSize: '18px',
+              fontSize: '16px',
               fontWeight: 700,
             }}
           >
@@ -286,6 +354,6 @@ export async function GET(request: Request) {
         </div>
       </div>
     ),
-    { width: 1080, height: 1320 }
+    { width: 1080, height: 1350 }
   );
 }
