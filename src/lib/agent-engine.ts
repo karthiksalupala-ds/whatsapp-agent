@@ -596,6 +596,206 @@ async function advanceCartReply(params: {
   return { reply, draft: next };
 }
 
+async function runOwnerGeminiAssistant(
+  tenant: Tenant,
+  products: Product[],
+  orders: Awaited<ReturnType<typeof repo.listOrders>>,
+  text: string
+): Promise<string | null> {
+  if (!isGeminiConfigured()) return null;
+  try {
+    const customers = await repo.listCustomers(tenant.id);
+    const google = createGoogle({ apiKey: appConfig.geminiApiKey });
+    const agent = new ToolLoopAgent({
+      model: google(appConfig.geminiModel),
+      stopWhen: isStepCount(4),
+      providerOptions: {
+        google: { thinkingConfig: { thinkingLevel: 'minimal' } },
+      },
+      instructions: `You are the crisp, trustworthy Digital Munim (shop assistant) for ${tenant.name} (${tenant.city}) speaking ONLY to the business owner ${tenant.ownerName}.
+RULES:
+1. Answer in 2–5 short crisp lines using EXACT numbers from tool results — never guess or fabricate sales/balances.
+2. Mirror the owner's language (natural Telugu/Tenglish or English).
+3. Use WhatsApp *single asterisks* for bold (never **double**). Format rupees with commas (₹1,450) and phones with +91 spacing.
+4. NEVER show internal IDs like prod_sm25 or raw JSON.
+5. For toggles (disable/out-of-stock/enable a rice variety), call \`toggle_product_availability\` and confirm briefly.
+6. Stay focused on shop operations (sales, pending payments, customers, stock, products). No SEO/fluff/essays.
+
+Catalog summary (use internal_id only in tool calls):
+${products
+  .map(
+    (p) =>
+      `- ${p.name} (${p.unitLabel}) [internal_id=${p.id}]: Retail ₹${p.retailPrice}, WS ₹${p.wholesalePrice}, Stock ${p.stockQty}, Active=${p.isActive}`
+  )
+  .join('\n')}`,
+      tools: {
+        get_sales_report: tool({
+          description: 'Get real sales totals, bag counts, order counts, and top-selling varieties for the last N days (1=today, 7=this week, 30=this month).',
+          inputSchema: z.object({
+            days: z.number().int().min(1).max(30).optional().describe('Window in days (1=today, 7=week, 30=month)'),
+          }),
+          execute: async ({ days }) => {
+            const windowDays = days || 1;
+            const cutoff = Date.now() - windowDays * 24 * 60 * 60 * 1000;
+            const inWindow = orders.filter(
+              (o) => o.status !== 'rejected' && Date.parse(o.createdAt) >= cutoff
+            );
+            const totalRevenue = inWindow.reduce((s, o) => s + o.totalAmount, 0);
+            const paidAmount = inWindow
+              .filter((o) => o.paymentStatus === 'paid')
+              .reduce((s, o) => s + o.totalAmount, 0);
+            const unpaidAmount = totalRevenue - paidAmount;
+            const byProduct = new Map<string, { name: string; bags: number; revenue: number }>();
+            for (const o of inWindow) {
+              for (const it of o.items) {
+                const label = cleanProductDisplayName(it.productName, it.unitLabel);
+                const cur = byProduct.get(label) || { name: label, bags: 0, revenue: 0 };
+                cur.bags += it.qty;
+                cur.revenue += it.lineTotal;
+                byProduct.set(label, cur);
+              }
+            }
+            const topVarieties = [...byProduct.values()].sort((a, b) => b.bags - a.bags);
+            return {
+              windowDays,
+              orderCount: inWindow.length,
+              totalRevenue,
+              paidAmount,
+              unpaidAmount,
+              awaitingApproval: inWindow.filter((o) => o.status === 'awaiting_approval').length,
+              outForDelivery: inWindow.filter((o) => o.status === 'out_for_delivery').length,
+              delivered: inWindow.filter((o) => o.status === 'delivered').length,
+              totalBagsSold: topVarieties.reduce((s, v) => s + v.bags, 0),
+              topVarieties,
+            };
+          },
+        }),
+        get_pending_payments: tool({
+          description: 'List customers with unpaid active orders and total pending balance.',
+          inputSchema: z.object({
+            limit: z.number().int().min(1).max(15).optional().describe('Max unpaid orders to return'),
+          }),
+          execute: async ({ limit }) => {
+            const unpaid = orders.filter(
+              (o) => o.status !== 'rejected' && o.paymentStatus === 'unpaid'
+            );
+            const totalPending = unpaid.reduce((s, o) => s + o.totalAmount, 0);
+            return {
+              totalPending,
+              unpaidCount: unpaid.length,
+              items: unpaid.slice(0, limit || 10).map((o) => ({
+                orderNumber: o.orderNumber,
+                customerName: o.customerName,
+                phone: formatIndianPhone(o.customerPhone),
+                amount: o.totalAmount,
+                paymentMethod: o.paymentMethod === 'upi' ? 'UPI' : 'COD',
+                status: o.status,
+              })),
+            };
+          },
+        }),
+        lookup_customer: tool({
+          description: 'Look up a customer by name or phone digits to see order history, total spent, and pending balance.',
+          inputSchema: z.object({
+            query: z.string().min(1).describe('Customer name or phone digits'),
+          }),
+          execute: async ({ query }) => {
+            const q = query.toLowerCase().trim();
+            const qDigits = q.replace(/[^\d]/g, '');
+            const matches = customers.filter(
+              (c) =>
+                c.name.toLowerCase().includes(q) ||
+                (qDigits.length >= 4 && c.phone.replace(/[^\d]/g, '').includes(qDigits))
+            );
+            if (matches.length === 0) return { found: false, matches: [] };
+            return {
+              found: true,
+              matches: matches.slice(0, 5).map((c) => {
+                const custOrders = orders.filter(
+                  (o) => o.status !== 'rejected' && samePhoneDigits(o.customerPhone, c.phone)
+                );
+                const totalSpent = custOrders.reduce((s, o) => s + o.totalAmount, 0);
+                const pendingBalance = custOrders
+                  .filter((o) => o.paymentStatus === 'unpaid')
+                  .reduce((s, o) => s + o.totalAmount, 0);
+                const last = custOrders[0];
+                return {
+                  name: c.name,
+                  phone: formatIndianPhone(c.phone),
+                  area: c.area,
+                  orderCount: custOrders.length,
+                  totalSpent,
+                  pendingBalance,
+                  lastOrder: last
+                    ? {
+                        orderNumber: last.orderNumber,
+                        amount: last.totalAmount,
+                        status: last.status,
+                        items: last.items.map((i) => `${i.qty}× ${cleanProductDisplayName(i.productName, i.unitLabel)}`),
+                      }
+                    : null,
+                };
+              }),
+            };
+          },
+        }),
+        get_inventory_status: tool({
+          description: 'List current stock levels, retail/wholesale prices, and active status of rice varieties.',
+          inputSchema: z.object({
+            lowStockOnly: z.boolean().optional().describe('Set true to return only low-stock varieties'),
+          }),
+          execute: async ({ lowStockOnly }) => {
+            const list = lowStockOnly
+              ? products.filter((p) => p.stockQty <= tenant.lowStockLimit)
+              : products;
+            return {
+              lowStockLimit: tenant.lowStockLimit,
+              items: list.map((p) => ({
+                name: cleanProductDisplayName(p.name, p.unitLabel),
+                retailPrice: p.retailPrice,
+                wholesalePrice: p.wholesalePrice,
+                stockQty: p.stockQty,
+                isActive: p.isActive,
+                isLowStock: p.stockQty <= tenant.lowStockLimit,
+              })),
+            };
+          },
+        }),
+        toggle_product_availability: tool({
+          description: 'Enable or disable a rice variety in the live WhatsApp catalog (e.g. out of stock / hide or re-enable).',
+          inputSchema: z.object({
+            productId: z.string().describe('Internal product ID from catalog'),
+            isActive: z.boolean().describe('false to hide/disable, true to re-enable'),
+          }),
+          execute: async ({ productId, isActive }) => {
+            const target = products.find((p) => p.id === productId);
+            if (!target) return { ok: false, error: 'Product not found' };
+            const updated = await repo.updateProduct(tenant.id, target.id, { isActive });
+            await repo.addEvent(
+              tenant.id,
+              'catalog_updated',
+              `${target.name} (${target.unitLabel}) marked ${isActive ? 'ACTIVE' : 'HIDDEN'} by owner via WhatsApp`,
+              { productId: target.id, isActive }
+            );
+            return {
+              ok: Boolean(updated),
+              name: cleanProductDisplayName(target.name, target.unitLabel),
+              isActive,
+            };
+          },
+        }),
+      },
+    });
+
+    const result = await agent.generate({ prompt: text });
+    const cleaned = sanitizeWhatsAppMarkdown(result.text || '');
+    return cleaned || null;
+  } catch (err) {
+    console.warn('[KaryaFlow] Owner Gemini assistant error:', err instanceof Error ? err.message : err);
+    return null;
+  }
+}
+
 async function handleOwnerMessage(
   tenant: Tenant,
   input: InboundMessageInput
@@ -859,7 +1059,8 @@ async function handleOwnerMessage(
     repo.listOrders(tenant.id),
   ]);
 
-  if (lower.includes('stock')) {
+  // Only catch simple direct stock update/check commands; route rich questions ("out of stock chey") to Owner Assistant!
+  if (lower.includes('stock') && !/\b(disable|enable|hide|show|off|on|stop|bandh|remove|activate|out\s+of\s+stock|unavailable|khatam|ayipoy|week|month|sold|ammayi)\b/i.test(lower)) {
     const product = matchProductInText(text, products);
     const numMatch = text.replace(/\b(10|25|50)\s*kgs?\b/gi, '').match(/\b(\d{1,4})\b/);
     if (product && numMatch && !lower.includes('low')) {
@@ -967,26 +1168,52 @@ async function handleOwnerMessage(
     return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [msg], ownerAlerts: [], driverAlerts };
   }
 
-  if (/(today|summary|orders|pending|payment|report|hisab|entha|list)/i.test(lower)) {
+  const ownerWords = lower.split(/\s+/).filter(Boolean).length;
+  const isDirectSummaryCmd =
+    ownerWords <= 3 &&
+    /^(today|summary|orders|today\s+orders|today\s+summary|pending|payments?|report|hisab|status|dashboard)$/i.test(
+      lower.trim()
+    );
+  if (isDirectSummaryCmd) {
     const msg = await sendAndStoreReply({
       tenant,
       toPhone: tenant.ownerPhone,
       content: buildOwnerSummaryText(tenant, orders, products),
+      buttons: ownerMenuButtons,
       engine: 'local-engine',
       sourceChannel: input.sourceChannel,
     });
     return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [msg], ownerAlerts: [], driverAlerts };
   }
 
+  // Natural language / voice questions -> Owner Digital Munim (Gemini + live Supabase tools!)
+  if (
+    isGeminiConfigured() &&
+    !/^\s*(hi+|hello+|hey+|help|menu|commands?)\s*[?!.]*\s*$/i.test(lower)
+  ) {
+    const ownerAiReply = await runOwnerGeminiAssistant(tenant, products, orders, text);
+    if (ownerAiReply) {
+      const msg = await sendAndStoreReply({
+        tenant,
+        toPhone: tenant.ownerPhone,
+        content: ownerAiReply,
+        buttons: ownerMenuButtons,
+        engine: 'gemini',
+        sourceChannel: input.sourceChannel,
+      });
+      return { latencyMs: Date.now() - started, engine: 'gemini', replies: [msg], ownerAlerts: [], driverAlerts };
+    }
+  }
+
   const help = await sendAndStoreReply({
     tenant,
     toPhone: tenant.ownerPhone,
     content: [
-      `Hi ${tenant.ownerName}! Owner Desk commands:`,
-      '• `Sona Masoori 25kg 1490 chey`',
-      '• `Basmati stock 50`',
-      '• `approve SLM-104 fee 50`',
-      '• Tap a quick button below:',
+      `Hi ${tenant.ownerName}! *Owner Assistant* ready:`,
+      '• Ask anything: _"Ee week Sona Masoori enni bags ammayi?"_',
+      '• Dues / CRM: _"Pending payments evari daggara?"_ / _"Karthik balance?"_',
+      '• Edit: _"Sona 25kg 1490 chey"_ · _"Brown rice disable chey"_',
+      '• Or tap a quick button below:',
     ].join('\n'),
     buttons: ownerMenuButtons,
     engine: 'local-engine',
@@ -1301,8 +1528,24 @@ export async function processInboundMessage(
   const tenant = await repo.getTenant(input.tenantId);
   if (!tenant) throw new Error(`Tenant not found: ${input.tenantId}`);
 
+  // Transcribe voice notes upfront so BOTH owner and customer voice notes work seamlessly!
+  let resolvedVoiceTranscript = input.voiceTranscript;
+  if (!resolvedVoiceTranscript && input.audioBase64 && input.messageType === 'voice') {
+    const transcribed = await transcribeVoiceNoteWithGemini(
+      input.audioBase64,
+      input.audioMimeType || 'audio/ogg'
+    );
+    if (transcribed) {
+      resolvedVoiceTranscript = transcribed;
+      console.log('[KaryaFlow] Voice transcribed cleanly');
+    }
+  }
+
   if (samePhoneDigits(input.fromPhone, tenant.ownerPhone)) {
-    return handleOwnerMessage(tenant, input);
+    return handleOwnerMessage(tenant, {
+      ...input,
+      ...(resolvedVoiceTranscript ? { voiceTranscript: resolvedVoiceTranscript } : {}),
+    });
   }
 
   if (tenant.driverPhone && samePhoneDigits(input.fromPhone, tenant.driverPhone)) {
@@ -1361,18 +1604,6 @@ export async function processInboundMessage(
     }),
     repo.listMessages(tenant.id, input.fromPhone),
   ]);
-
-  let resolvedVoiceTranscript = input.voiceTranscript;
-  if (!resolvedVoiceTranscript && input.audioBase64 && input.messageType === 'voice') {
-    const transcribed = await transcribeVoiceNoteWithGemini(
-      input.audioBase64,
-      input.audioMimeType || 'audio/ogg'
-    );
-    if (transcribed) {
-      resolvedVoiceTranscript = transcribed;
-      console.log('[KaryaFlow] Voice transcribed cleanly');
-    }
-  }
 
   const rawText = (resolvedVoiceTranscript || input.text || '').trim();
   const lower = normalizeTypoText(rawText);
