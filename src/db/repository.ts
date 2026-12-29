@@ -949,7 +949,7 @@ export const repo = {
 
   async getSnapshot(
     tenantId = RICE_MILL_TENANT_ID,
-    customerPhone = DEMO_CUSTOMER_PHONE
+    customerPhone?: string
   ): Promise<DashboardSnapshot> {
     const [tenants, tenant, products, orders, customers] = await Promise.all([
       repo.listTenants(),
@@ -960,8 +960,13 @@ export const repo = {
     ]);
 
     const activeTenant = tenant || tenants[0];
+    const resolvedCustomerPhone =
+      customerPhone ||
+      orders.find((o) => o.sourceChannel === 'whatsapp')?.customerPhone ||
+      customers[0]?.phone ||
+      DEMO_CUSTOMER_PHONE;
     const [customerMessages, ownerMessages, driverMessages] = await Promise.all([
-      repo.listMessages(activeTenant.id, customerPhone),
+      repo.listMessages(activeTenant.id, resolvedCustomerPhone),
       repo.listMessages(activeTenant.id, activeTenant.ownerPhone || DEMO_OWNER_PHONE),
       repo.listMessages(activeTenant.id, activeTenant.driverPhone || DEMO_DRIVER_PHONE),
     ]);
@@ -1042,7 +1047,7 @@ export const repo = {
       orders,
       customers,
       messages: {
-        customerPhone,
+        customerPhone: resolvedCustomerPhone,
         customerMessages,
         ownerMessages,
         driverMessages,

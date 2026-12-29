@@ -34,7 +34,7 @@ import QRCode from 'qrcode';
 import { buildUpiLink } from '@/lib/utils';
 import { buildOrdersCsv } from '@/lib/sheets-export';
 import { downloadWhatsAppMedia, sendWhatsAppTypingIndicator } from '@/lib/whatsapp-cloud';
-import { DEMO_CUSTOMER_PHONE, RICE_MILL_TENANT_ID } from '@/db/seed-data';
+import { DEMO_CUSTOMER_PHONE, RICE_MILL_TENANT_ID, buildSeedState } from '@/db/seed-data';
 
 export const runtime = 'nodejs';
 
@@ -112,7 +112,7 @@ app.post('/auth/logout', (c) => {
 app.get('/dashboard', async (c) => {
   if (!isAuthorized(c)) return c.json({ error: 'Unauthorized' }, 401);
   const tenantId = c.req.query('tenantId') || RICE_MILL_TENANT_ID;
-  const customerPhone = c.req.query('customerPhone') || DEMO_CUSTOMER_PHONE;
+  const customerPhone = c.req.query('customerPhone') || undefined;
   const snapshot = await repo.getSnapshot(tenantId, customerPhone);
   return c.json(snapshot);
 });
@@ -303,13 +303,11 @@ app.post('/orders/:id/location', async (c) => {
   return c.json({ ok: true, driverGps: point });
 });
 
-// Public demo sample PDF used on the landing page showcase (read-only seed ord_103 only)
+// Public demo sample PDF used on the landing page showcase (read-only in-memory sample)
 app.get('/demo/sample-invoice', async (c) => {
-  const [tenant, order] = await Promise.all([
-    repo.getTenant(RICE_MILL_TENANT_ID),
-    repo.getOrder(RICE_MILL_TENANT_ID, 'ord_103'),
-  ]);
-  if (!tenant || !order) return c.json({ error: 'Sample invoice unavailable' }, 404);
+  const sampleSeed = buildSeedState();
+  const tenant = sampleSeed.tenants[0];
+  const order = sampleSeed.orders[2];
   const pdfBuffer = await generateInvoicePdfBuffer(order, tenant);
   return new Response(new Uint8Array(pdfBuffer), {
     status: 200,

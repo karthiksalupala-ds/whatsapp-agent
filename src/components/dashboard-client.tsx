@@ -498,15 +498,17 @@ export function DashboardClient() {
             >
               <RefreshCw className="h-3.5 w-3.5" />
             </button>
-            <button
-              type="button"
-              onClick={handleResetDemo}
-              disabled={busy}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[#E5EAF0] bg-white px-3 py-1.5 text-[12.5px] font-medium text-[#475569] transition hover:bg-[#F7F9FC]"
-            >
-              <RotateCcw className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Reset Demo</span>
-            </button>
+            {snapshot.health.dbMode === 'local-demo-store' && (
+              <button
+                type="button"
+                onClick={handleResetDemo}
+                disabled={busy}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#E5EAF0] bg-white px-3 py-1.5 text-[12.5px] font-medium text-[#475569] transition hover:bg-[#F7F9FC]"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Reset Demo</span>
+              </button>
+            )}
           </div>
         </header>
 
