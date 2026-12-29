@@ -200,7 +200,7 @@ export async function submitOrderAndAlertOwner(params: {
       orderNumber: order.orderNumber,
       buttons: [
         { id: 'cmd_my_orders', title: 'My Orders' },
-        { id: 'cmd_catalog', title: 'Order More' },
+        { id: 'cmd_catalog', title: 'Rice Rates' },
       ],
     },
   });
@@ -211,7 +211,7 @@ export async function submitOrderAndAlertOwner(params: {
       body: customerText,
       buttons: [
         { id: 'cmd_my_orders', title: 'My Orders' },
-        { id: 'cmd_catalog', title: 'Order More' },
+        { id: 'cmd_catalog', title: 'Rice Rates' },
       ],
     });
   }

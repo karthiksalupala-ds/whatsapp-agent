@@ -184,11 +184,76 @@ function formatCartBlock(tenant: Tenant, products: Product[], draft: Conversatio
     .join('\n');
 }
 
+function isDirectCatalogRequest(rawText: string): boolean {
+  const lower = normalizeTypoText(rawText).trim();
+  // Never hijack advisory, health, comparison, cooking, or multi-word open questions!
+  if (
+    /\b(best|good|better|sugar|diabet|health|weight|diet|elder|old\s*people|patient|kid|child|which|diff|difference|compare|vs|recommend|suggest|why|when|how|time|evening|morning|discount|bulk|biryani|idli|dosa|soft|sticky|cook|water|doctor|glycemic|gi|ae\s|edi|edhi|manchi|cheppandi|difference)\b/i.test(
+      lower
+    ) ||
+    /(మంచి|షుగర్|ఆరోగ్యం|ఏది|తేడా|ఎలా|ఎందుకు|ఎప్పుడు|తగ్గి)/.test(lower)
+  ) {
+    return false;
+  }
+  const wordCount = lower.split(/\s+/).filter(Boolean).length;
+  if (wordCount <= 4 && /(rate|rates|price|catalog|list|menu|variet|entha|cost|రేట్|ధర|బియ్యం)/i.test(lower)) {
+    return true;
+  }
+  return /\b(show|send|give|share|today'?s?|all)\s+(me\s+)?(the\s+)?(rice\s+)?(rate|rates|price|prices|price\s*list|catalog|menu)\b/i.test(
+    lower
+  );
+}
+
+function shortOrderButtonLabel(product: Product): string {
+  const clean = product.name
+    .replace(/\s*\(Old\)/i, '')
+    .replace(/\s*Premium/i, '')
+    .replace(/\s*Everyday/i, '')
+    .replace(/Single Polish\s*/i, '')
+    .replace(/Telangana\s*/i, '')
+    .trim();
+  return `Order ${clean}`.slice(0, 20);
+}
+
+function homeButtons(hasPreviousOrder: boolean, lang: 'en' | 'te'): InteractiveButton[] {
+  if (lang === 'te') {
+    return [
+      { id: 'cmd_catalog', title: 'బియ్యం రేట్లు' },
+      hasPreviousOrder
+        ? { id: 'cmd_reorder', title: 'మళ్ళీ ఆర్డర్' }
+        : { id: 'cmd_my_orders', title: 'నా ఆర్డర్లు' },
+      { id: 'lang_en', title: 'English' },
+    ];
+  }
+  return [
+    { id: 'cmd_catalog', title: 'Rice Rates' },
+    hasPreviousOrder
+      ? { id: 'cmd_reorder', title: 'Order Again' }
+      : { id: 'cmd_my_orders', title: 'My Orders' },
+    { id: 'lang_te', title: 'తెలుగు' },
+  ];
+}
+
+function qtyButtons(lang: 'en' | 'te'): InteractiveButton[] {
+  if (lang === 'te') {
+    return [
+      { id: 'qty_1', title: '1 బస్తా' },
+      { id: 'qty_2', title: '2 బస్తాలు' },
+      { id: 'qty_5', title: '5 బస్తాలు' },
+    ];
+  }
+  return [
+    { id: 'qty_1', title: '1 Bag' },
+    { id: 'qty_2', title: '2 Bags' },
+    { id: 'qty_5', title: '5+ Wholesale' },
+  ];
+}
+
 function buttonsForDraftStage(draft: ConversationDraft): InteractiveButton[] {
+  const lang = draft.lang || 'en';
   if (draft.items && draft.items.length > 0) {
     if (!draft.deliveryArea && !draft.deliveryLat) {
       return [
-        { id: 'cmd_catalog', title: 'Add More Rice' },
         { id: 'cmd_change_qty', title: 'Change Qty' },
         { id: 'cancel_draft', title: 'Cancel' },
       ];
@@ -207,17 +272,28 @@ function buttonsForDraftStage(draft: ConversationDraft): InteractiveButton[] {
     ];
   }
   if (draft.pendingProductId) {
+    return qtyButtons(lang);
+  }
+  return homeButtons(false, lang);
+}
+
+function buttonsForGeminiReply(
+  replyText: string,
+  products: Product[],
+  draft: ConversationDraft
+): InteractiveButton[] {
+  if (draft.items && draft.items.length > 0) {
+    return buttonsForDraftStage(draft);
+  }
+  const recommended = matchProductInText(replyText, products);
+  if (recommended) {
     return [
-      { id: 'qty_1', title: '1 Bag' },
-      { id: 'qty_2', title: '2 Bags' },
-      { id: 'qty_5', title: '5 Bags (Wholesale)' },
+      { id: `pick_${recommended.id}`, title: shortOrderButtonLabel(recommended) },
+      { id: 'cmd_catalog', title: draft.lang === 'te' ? 'బియ్యం రేట్లు' : 'Rice Rates' },
+      { id: 'cmd_my_orders', title: draft.lang === 'te' ? 'నా ఆర్డర్లు' : 'My Orders' },
     ];
   }
-  return [
-    { id: 'cmd_catalog', title: 'Rice Rates' },
-    { id: 'cmd_sample_order', title: 'Quick Order' },
-    { id: 'cmd_my_orders', title: 'My Orders' },
-  ];
+  return homeButtons(false, draft.lang || 'en');
 }
 
 function getWelcomeBannerUrl(): string {
@@ -253,22 +329,7 @@ function isTelugu(draft: ConversationDraft): boolean {
 }
 
 function welcomeButtons(hasPreviousOrder: boolean, lang: 'en' | 'te'): InteractiveButton[] {
-  if (lang === 'te') {
-    return [
-      { id: 'cmd_catalog', title: 'బియ్యం రేట్లు' },
-      hasPreviousOrder
-        ? { id: 'cmd_reorder', title: 'మళ్ళీ ఆర్డర్' }
-        : { id: 'cmd_sample_order', title: 'త్వరిత ఆర్డర్' },
-      { id: 'lang_en', title: 'English' },
-    ];
-  }
-  return [
-    { id: 'cmd_catalog', title: 'Rice Rates' },
-    hasPreviousOrder
-      ? { id: 'cmd_reorder', title: 'Order Again' }
-      : { id: 'cmd_sample_order', title: 'Quick Order' },
-    { id: 'lang_te', title: 'తెలుగు' },
-  ];
+  return homeButtons(hasPreviousOrder, lang);
 }
 
 async function sendAndStoreReply(params: {
@@ -352,11 +413,7 @@ async function advanceCartReply(params: {
       tenant,
       toPhone: phone,
       content: `${prefix}${block}\n\nChoose payment method:`,
-      buttons: [
-        { id: 'pay_upi', title: 'UPI / Online' },
-        { id: 'pay_cod', title: 'Cash on Delivery' },
-        { id: 'cmd_catalog', title: 'Add More Rice' },
-      ],
+      buttons: buttonsForDraftStage(next),
       engine: params.engine,
       sourceChannel,
     });
@@ -371,11 +428,7 @@ async function advanceCartReply(params: {
     toPhone: phone,
     content: `${prefix}${block}\n\nConfirm to send this order for owner approval?`,
     footer: 'PDF Bill + UPI QR after approval',
-    buttons: [
-      { id: 'confirm_order', title: 'Confirm Order' },
-      { id: 'cmd_change_qty', title: 'Change Qty' },
-      { id: 'cancel_draft', title: 'Cancel' },
-    ],
+    buttons: buttonsForDraftStage(next),
     engine: params.engine,
     sourceChannel,
   });
@@ -686,6 +739,7 @@ STRICT RULES:
 3. REMEMBER the conversation history and current cart below — never ask for something the customer already told you!
 4. Free delivery at ${tenant.freeDeliveryMinBags}+ bags (default ₹${tenant.defaultDeliveryFee} fee below).
 5. Always guide to the single next missing step (variety → qty → area → payment mode → confirm).
+6. For health/diet questions (e.g., sugar/diabetes, weight loss, elders), recommend the best matching rice from our catalog (usually Single Polish Brown Rice for lower GI) WITH its exact live retail & wholesale price, and add a short friendly note to follow doctor's advice.
 
 Catalog:
 ${products
@@ -912,10 +966,7 @@ export async function processInboundMessage(
       tenant,
       toPhone: customer.phone,
       content: `📍 Delivery location saved: *${draft.deliveryArea}*.\n\nTap *Rice Rates* below to pick your bags!`,
-      buttons: [
-        { id: 'cmd_catalog', title: 'Rice Rates' },
-        { id: 'cmd_sample_order', title: 'Quick Order' },
-      ],
+      buttons: homeButtons(false, draft.lang || 'en'),
       engine: 'local-engine',
       sourceChannel: input.sourceChannel,
     });
@@ -925,15 +976,13 @@ export async function processInboundMessage(
   // ── 2. Interactive button & list-menu handlers (instant, zero ambiguity!) ─
   if (input.buttonId === 'cancel_draft' || /^(cancel|reset|stop|vaddu)\b/i.test(lower)) {
     await repo.setDraft(tenant.id, customer.phone, {});
+    const allOrders = await repo.listOrders(tenant.id);
+    const hasPrev = allOrders.some((o) => o.customerPhone === customer.phone);
     const reply = await sendAndStoreReply({
       tenant,
       toPhone: customer.phone,
       content: 'Order cleared. Tap *Rice Rates* anytime to start a fresh order!',
-      buttons: [
-        { id: 'cmd_catalog', title: 'Rice Rates' },
-        { id: 'cmd_sample_order', title: 'Quick Order' },
-        { id: 'cmd_my_orders', title: 'My Orders' },
-      ],
+      buttons: homeButtons(hasPrev, draft.lang || 'en'),
       engine: 'local-engine',
       sourceChannel: input.sourceChannel,
     });
@@ -1044,10 +1093,7 @@ export async function processInboundMessage(
       tenant,
       toPhone: customer.phone,
       content,
-      buttons: [
-        { id: 'cmd_catalog', title: 'Rice Rates' },
-        { id: 'cmd_sample_order', title: 'Quick Order' },
-      ],
+      buttons: homeButtons(mine.length > 0, draft.lang || 'en'),
       engine: 'local-engine',
       sourceChannel: input.sourceChannel,
     });
@@ -1063,11 +1109,7 @@ export async function processInboundMessage(
       tenant,
       toPhone: customer.phone,
       content: `How many bags of *${p.name} (${p.unitLabel})*?\nRetail ₹${p.retailPrice} · Wholesale (${p.wholesaleMinQty}+): ₹${p.wholesalePrice}`,
-      buttons: [
-        { id: 'qty_1', title: '1 Bag' },
-        { id: 'qty_2', title: '2 Bags' },
-        { id: 'qty_5', title: '5 Bags (Wholesale)' },
-      ],
+      buttons: qtyButtons(draft.lang || 'en'),
       engine: 'local-engine',
       sourceChannel: input.sourceChannel,
     });
@@ -1107,11 +1149,7 @@ export async function processInboundMessage(
         content: isTelugu(draft)
           ? `*${p.name}* (${p.unitLabel})\nరిటైల్ ₹${p.retailPrice.toLocaleString('en-IN')} · హోల్‌సేల్ (${p.wholesaleMinQty}+) ₹${p.wholesalePrice.toLocaleString('en-IN')}\nస్టాక్: ${p.stockQty}`
           : `*${p.name}* (${p.unitLabel})\nRetail ₹${p.retailPrice.toLocaleString('en-IN')} · Wholesale (${p.wholesaleMinQty}+) ₹${p.wholesalePrice.toLocaleString('en-IN')}\n${p.stockQty} bags in stock`,
-        buttons: [
-          { id: 'qty_1', title: isTelugu(draft) ? '1 బస్తా' : '1 Bag' },
-          { id: 'qty_2', title: isTelugu(draft) ? '2 బస్తాలు' : '2 Bags' },
-          { id: 'qty_5', title: isTelugu(draft) ? '5 బస్తాలు' : '5 Bags (Wholesale)' },
-        ],
+        buttons: qtyButtons(draft.lang || 'en'),
         engine: 'local-engine',
         sourceChannel: input.sourceChannel,
       });
@@ -1332,11 +1370,7 @@ export async function processInboundMessage(
       content: isTelugu(draft)
         ? `*${matchedProduct.name}* (${matchedProduct.unitLabel})\nరిటైల్ ₹${matchedProduct.retailPrice.toLocaleString('en-IN')} · హోల్‌సేల్ (${matchedProduct.wholesaleMinQty}+) ₹${matchedProduct.wholesalePrice.toLocaleString('en-IN')}\nస్టాక్: ${matchedProduct.stockQty}`
         : `*${matchedProduct.name}* (${matchedProduct.unitLabel})\nRetail ₹${matchedProduct.retailPrice.toLocaleString('en-IN')} · Wholesale (${matchedProduct.wholesaleMinQty}+) ₹${matchedProduct.wholesalePrice.toLocaleString('en-IN')}\n${matchedProduct.stockQty} bags in stock`,
-      buttons: [
-        { id: 'qty_1', title: isTelugu(draft) ? '1 బస్తా' : '1 Bag' },
-        { id: 'qty_2', title: isTelugu(draft) ? '2 బస్తాలు' : '2 Bags' },
-        { id: 'qty_5', title: isTelugu(draft) ? '5 బస్తాలు' : '5 Bags (Wholesale)' },
-      ],
+      buttons: qtyButtons(draft.lang || 'en'),
       engine: 'local-engine',
       sourceChannel: input.sourceChannel,
     });
@@ -1389,7 +1423,7 @@ export async function processInboundMessage(
   }
 
   // 3f. Delivery area reply — reject vague single words like "hyd" and ask for GPS pin!
-  if ((detectedArea || draft.stage === 'awaiting_area') && draft.items && draft.items.length > 0 && rawText.length >= 2 && rawText.length <= 100 && !/(rate|price|hi|hello)/i.test(lower)) {
+  if ((detectedArea || draft.stage === 'awaiting_area') && draft.items && draft.items.length > 0 && rawText.length >= 2 && rawText.length <= 100 && !/[?]/.test(rawText) && !/(rate|price|hi|hello|best|sugar|diabet)/i.test(lower)) {
     if (isVagueLocation(rawText)) {
       const reply = await sendAndStoreReply({
         tenant,
@@ -1419,8 +1453,9 @@ export async function processInboundMessage(
     return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
   }
 
-  // 3g. Asking for rates / catalog / menu -> 6-photo Rate Card Poster + Interactive List Menu!
-  if (/(rate|price|catalog|list|menu|variet|entha|cost|రేట్|ధర|బియ్యం)/i.test(lower)) {
+  // 3g. Direct rates / catalog / menu request ONLY -> 6-photo Rate Card Poster + Interactive List Menu!
+  // Advisory/health/comparison questions (e.g. "Sugar unnavallaki ae rice best, price entha?") go straight to Gemini.
+  if (isDirectCatalogRequest(rawText)) {
     const posterPath = getCatalogPosterPath(tenant.id, products);
     const posterUrl = `${appConfig.appUrl}${posterPath}`;
     const posterMsg = await repo.addMessage(tenant.id, {
@@ -1496,7 +1531,7 @@ export async function processInboundMessage(
             tenant,
             toPhone: customer.phone,
             content: aiRes.replyText,
-            buttons: buttonsForDraftStage(aiRes.draft),
+            buttons: buttonsForGeminiReply(aiRes.replyText, products, aiRes.draft),
             engine: 'gemini',
             sourceChannel: input.sourceChannel,
           });
@@ -1526,7 +1561,7 @@ export async function processInboundMessage(
         tenant,
         toPhone: customer.phone,
         content: orReply,
-        buttons: buttonsForDraftStage(draft),
+        buttons: buttonsForGeminiReply(orReply, products, draft),
         engine: 'openrouter',
         sourceChannel: input.sourceChannel,
       });
