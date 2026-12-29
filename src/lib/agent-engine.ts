@@ -20,13 +20,26 @@ import type {
   ConversationDraft,
   InboundMessageInput,
   InboundProcessResult,
+  InteractiveButton,
+  InteractiveListMenu,
   PaymentMethod,
   Product,
   Tenant,
 } from './types';
 
+function normalizeTypoText(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/\b2t\s*kg\b/g, '25kg') // real user typo from screenshot: "2tkg" -> "25kg"
+    .replace(/\b2\s*5\s*kg\b/g, '25kg')
+    .replace(/\b5\s*0\s*kg\b/g, '50kg')
+    .replace(/\b1\s*0\s*kg\b/g, '10kg')
+    .replace(/\bsona\s*mas+o+r+i+\b/g, 'sona masoori')
+    .replace(/\bbas+m+a+t+h*i+\b/g, 'basmati');
+}
+
 function matchProductInText(text: string, products: Product[]): Product | null {
-  const lower = text.toLowerCase();
+  const lower = normalizeTypoText(text);
   const wants50 = /\b50\s*k?g?\b/.test(lower);
   const wants10 = /\b10\s*k?g?\b/.test(lower);
   const wants25 = /\b25\s*k?g?\b/.test(lower);
@@ -57,77 +70,270 @@ function matchProductInText(text: string, products: Product[]): Product | null {
   return best?.product || null;
 }
 
-function parseQuantity(text: string): number {
-  const m1 = text.match(/(\d+)\s*(?:bags?|bag|బాగ్స్?|బస్తాలు?|బస్తా|basta|pack|qty)/i);
+function parseExplicitQuantity(text: string): number | null {
+  const cleaned = normalizeTypoText(text)
+    .replace(/\b(10|25|50)\s*kg\b/gi, '')
+    .replace(/\b(?:rs\.?|inr|₹)\s*\d{3,5}\b/gi, '')
+    .replace(/\b\d{4,6}\b/g, ''); // ignore prices / pincodes
+
+  const m1 = cleaned.match(/(\d+)\s*(?:bags?|bag|బాగ్స్?|బస్తాలు?|బస్తా|basta|pack|qty|kavali|kavale|pampandi)/i);
   if (m1) return Math.min(200, Math.max(1, Number(m1[1])));
 
-  // Avoid confusing 25kg / 50kg / 10kg / price numbers with quantity
-  const stripped = text
-    .replace(/\b(10|25|50)\s*kg\b/gi, '')
-    .replace(/\b(?:rs\.?|inr|₹)?\s*\d{3,5}\b/gi, '');
-  const m2 = stripped.match(/\b([1-9]\d?)\b/);
+  const m2 = cleaned.match(/^\s*(\d{1,3})\s*$/);
   if (m2) return Math.min(200, Math.max(1, Number(m2[1])));
-  return 1;
+
+  const m3 = cleaned.match(/\b([1-9]\d?)\b/);
+  if (m3) return Math.min(200, Math.max(1, Number(m3[1])));
+
+  if (/\b(oka|one)\b/i.test(cleaned)) return 1;
+  if (/\b(rendu|two)\b/i.test(cleaned)) return 2;
+  if (/\b(moodu|three)\b/i.test(cleaned)) return 3;
+  if (/\b(nalugu|four)\b/i.test(cleaned)) return 4;
+  if (/\b(aidu|five)\b/i.test(cleaned)) return 5;
+  return null;
 }
 
-function detectHyderabadArea(text: string): (typeof HYDERABAD_LOCATIONS)[number] | null {
+function detectHyderabadArea(text: string): { label: string; lat?: number; lng?: number } | null {
   const lower = text.toLowerCase();
-  const hints: Record<string, string> = {
-    kukatpally: 'Kukatpally',
-    kphb: 'Kukatpally',
-    miyapur: 'Miyapur',
-    madhapur: 'Madhapur',
-    hitec: 'Madhapur',
-    banjara: 'Banjara Hills',
-    secunderabad: 'Secunderabad',
-    begumpet: 'Secunderabad',
-    'lb nagar': 'LB Nagar',
-    lbnagar: 'LB Nagar',
-    ameerpet: 'Ameerpet',
-    gachibowli: 'Gachibowli',
-  };
-  for (const [key, target] of Object.entries(hints)) {
-    if (lower.includes(key)) {
-      return HYDERABAD_LOCATIONS.find((l) => l.label.includes(target)) || null;
+  const hints: Array<{ match: RegExp; area: string }> = [
+    { match: /\b(uppal|boduppal|peerzadiguda)\b/i, area: 'Uppal, Hyderabad' },
+    { match: /\b(kukatpally|kphb)\b/i, area: 'Kukatpally (KPHB)' },
+    { match: /\b(miyapur|bachupally|nizampet)\b/i, area: 'Miyapur' },
+    { match: /\b(madhapur|hitec|kondapur)\b/i, area: 'Madhapur' },
+    { match: /\b(banjara|jubilee)\b/i, area: 'Banjara Hills' },
+    { match: /\b(secunderabad|begumpet|tarnaka|malkajgiri)\b/i, area: 'Secunderabad' },
+    { match: /\b(lb\s*nagar|lbnagar|dilsukhnagar|vanasthalipuram)\b/i, area: 'LB Nagar' },
+    { match: /\b(ameerpet|sr\s*nagar|punjagutta)\b/i, area: 'Ameerpet' },
+    { match: /\b(gachibowli|manikonda|tolichowki)\b/i, area: 'Gachibowli' },
+    { match: /\b(mehdipatnam|attapur|rajendranagar)\b/i, area: 'Mehdipatnam' },
+    { match: /\b(charminar|old city|malakpet|koti)\b/i, area: 'Old City, Hyderabad' },
+  ];
+  for (const h of hints) {
+    if (h.match.test(lower)) {
+      const coords = HYDERABAD_LOCATIONS.find((l) =>
+        l.label.toLowerCase().includes(h.area.split(/[ ,]/)[0].toLowerCase())
+      );
+      return { label: h.area, lat: coords?.lat, lng: coords?.lng };
     }
+  }
+  if (/hyderabad/i.test(lower) && text.trim().length <= 80) {
+    return { label: text.trim().replace(/[,\s]+$/, '') };
   }
   return null;
 }
 
 function detectPaymentMethod(text: string): PaymentMethod | undefined {
-  const lower = text.toLowerCase();
-  if (/\b(cod|cash|cash on delivery|డెలివరీ)\b/i.test(lower)) return 'cod';
-  if (/\b(upi|gpay|phonepe|paytm|online|qr)\b/i.test(lower)) return 'upi';
+  const lower = text.toLowerCase().trim();
+  if (/\b(cod|cash|cash on delivery|door|offline|డెలివరీ)\b/i.test(lower)) return 'cod';
+  if (/\b(upi|online|gpay|google pay|phonepe|phone pe|paytm|qr|bank|digital)\b/i.test(lower))
+    return 'upi';
   return undefined;
 }
 
-function formatDraftQuoteMessage(
-  tenant: Tenant,
-  products: Product[],
-  draft: ConversationDraft
-): { text: string; hasLocation: boolean } {
-  const quote = calculateQuote(tenant, products, draft.items || []);
-  const lines = quote.lines.map(
-    (l) =>
-      `• ${l.qty}× *${l.product.name}* (${l.product.unitLabel})\n  ₹${l.unitPrice}/bag [${l.pricingTier.toUpperCase()}] = *₹${l.lineTotal.toLocaleString('en-IN')}*`
+function isAffirmative(text: string): boolean {
+  return /^(yes|yeah|yep|yup|ok|okay|confirm|done|sure|avunu|chey|cheyandi|ha|haa|proceed|place order|book)\b/i.test(
+    text.trim()
   );
-  const hasLocation = Boolean(draft.deliveryArea || draft.deliveryLat);
-  const text = [
-    '🧾 *Order Summary*',
-    '',
+}
+
+function isGreeting(text: string): boolean {
+  return /^(hi|hii+|hello|hey|namaste|namaskaram|start|menu|home|good morning|good evening)\b/i.test(
+    text.trim()
+  );
+}
+
+function buildCatalogListMenu(products: Product[]): InteractiveListMenu {
+  const rows = products
+    .filter((p) => p.isActive)
+    .slice(0, 10)
+    .map((p) => {
+      const shortName = `${p.name.replace(' (Old)', '').replace(' Premium', '').replace('Single Polish ', '')} ${p.unitLabel.replace(' bag', '')}`.slice(
+        0,
+        24
+      );
+      return {
+        id: `pick_${p.id}`,
+        title: shortName,
+        description: `₹${p.retailPrice} retail · ₹${p.wholesalePrice} (${p.wholesaleMinQty}+ bags) · Stock: ${p.stockQty}`.slice(
+          0,
+          72
+        ),
+      };
+    });
+  return {
+    buttonLabel: 'Choose Rice',
+    sections: [{ title: 'Fresh Rice Varieties', rows }],
+  };
+}
+
+function formatCartBlock(tenant: Tenant, products: Product[], draft: ConversationDraft): string {
+  if (!draft.items || draft.items.length === 0) return '';
+  const q = calculateQuote(tenant, products, draft.items);
+  const lines = q.lines.map(
+    (l) =>
+      `• ${l.qty}× *${l.product.name}* (${l.product.unitLabel})\n  ₹${l.unitPrice}/bag ${l.pricingTier === 'wholesale' ? '(Wholesale)' : ''} = ₹${l.lineTotal.toLocaleString('en-IN')}`
+  );
+  return [
     ...lines,
     '',
-    `Subtotal: ₹${quote.subtotal.toLocaleString('en-IN')}`,
-    `Delivery: ${quote.deliveryNote}`,
-    `*Estimated Total: ₹${quote.totalAmount.toLocaleString('en-IN')}*`,
-    `Payment: ${(draft.paymentMethod || 'upi').toUpperCase()}`,
-    hasLocation
-      ? `📍 Location: *${draft.deliveryArea || 'Pin received'}*`
-      : '📍 _Tip: Drop a Hyderabad location pin or tell your area (e.g. Kukatpally)._',
-    '',
-    'Tap *Confirm Order* to send this to the owner for approval!',
-  ].join('\n');
-  return { text, hasLocation };
+    `Subtotal: ₹${q.subtotal.toLocaleString('en-IN')}`,
+    `Delivery: ${q.deliveryNote}`,
+    `*Total: ₹${q.totalAmount.toLocaleString('en-IN')}*`,
+    draft.deliveryArea ? `📍 Area: *${draft.deliveryArea}*` : null,
+    draft.paymentMethod ? `💳 Payment: *${draft.paymentMethod === 'upi' ? 'UPI / Online' : 'Cash on Delivery'}*` : null,
+  ]
+    .filter((x): x is string => x !== null)
+    .join('\n');
+}
+
+function buttonsForDraftStage(draft: ConversationDraft): InteractiveButton[] {
+  if (draft.items && draft.items.length > 0) {
+    if (!draft.deliveryArea && !draft.deliveryLat) {
+      return [
+        { id: 'cmd_catalog', title: 'Add More Rice' },
+        { id: 'cmd_change_qty', title: 'Change Qty' },
+        { id: 'cancel_draft', title: 'Cancel' },
+      ];
+    }
+    if (!draft.paymentMethod) {
+      return [
+        { id: 'pay_upi', title: 'UPI / Online' },
+        { id: 'pay_cod', title: 'Cash on Delivery' },
+        { id: 'cancel_draft', title: 'Cancel' },
+      ];
+    }
+    return [
+      { id: 'confirm_order', title: 'Confirm Order' },
+      { id: 'cmd_change_qty', title: 'Change Qty' },
+      { id: 'cancel_draft', title: 'Cancel' },
+    ];
+  }
+  if (draft.pendingProductId) {
+    return [
+      { id: 'qty_1', title: '1 Bag' },
+      { id: 'qty_2', title: '2 Bags' },
+      { id: 'qty_5', title: '5 Bags (Wholesale)' },
+    ];
+  }
+  return [
+    { id: 'cmd_catalog', title: 'Rice Rates' },
+    { id: 'cmd_sample_order', title: 'Quick Order' },
+    { id: 'cmd_my_orders', title: 'My Orders' },
+  ];
+}
+
+async function sendAndStoreReply(params: {
+  tenant: Tenant;
+  toPhone: string;
+  content: string;
+  buttons?: InteractiveButton[];
+  listMenu?: InteractiveListMenu;
+  header?: string;
+  footer?: string;
+  engine: 'gemini' | 'openrouter' | 'local-engine' | 'system';
+  sourceChannel: 'whatsapp' | 'simulator';
+}): Promise<ChatMessage> {
+  const messageType = params.listMenu || params.buttons ? 'interactive' : 'text';
+  const saved = await repo.addMessage(params.tenant.id, {
+    phone: params.toPhone,
+    role: 'agent',
+    direction: 'outbound',
+    content: params.content,
+    messageType,
+    meta: {
+      engine: params.engine,
+      ...(params.buttons ? { buttons: params.buttons } : {}),
+      ...(params.listMenu ? { listMenu: params.listMenu } : {}),
+      ...(params.header ? { header: params.header } : {}),
+      ...(params.footer ? { footer: params.footer } : {}),
+    },
+  });
+
+  if (params.sourceChannel === 'whatsapp') {
+    await sendWhatsAppCloudMessage({
+      to: params.toPhone,
+      body: params.content,
+      buttons: params.buttons,
+      listMenu: params.listMenu,
+      header: params.header,
+      footer: params.footer,
+    });
+  }
+  return saved;
+}
+
+async function advanceCartReply(params: {
+  tenant: Tenant;
+  products: Product[];
+  phone: string;
+  draft: ConversationDraft;
+  prefix?: string;
+  engine: 'gemini' | 'openrouter' | 'local-engine' | 'system';
+  sourceChannel: 'whatsapp' | 'simulator';
+}): Promise<{ reply: ChatMessage; draft: ConversationDraft }> {
+  const { tenant, products, phone, sourceChannel } = params;
+  const next = { ...params.draft };
+  const block = formatCartBlock(tenant, products, next);
+  const prefix = params.prefix ? `${params.prefix}\n\n` : '';
+
+  if (!next.deliveryArea && !next.deliveryLat) {
+    next.stage = 'awaiting_area';
+    await repo.setDraft(tenant.id, phone, next);
+    const reply = await sendAndStoreReply({
+      tenant,
+      toPhone: phone,
+      header: 'Step 1 of 2 · Delivery Area',
+      content: `${prefix}${block}\n\nWhich area in Hyderabad should we deliver to? Type your area (e.g. Uppal, KPHB) or share your Location Pin 📍.`,
+      footer: `Free delivery on ${tenant.freeDeliveryMinBags}+ bags`,
+      buttons: [
+        { id: 'cmd_catalog', title: 'Add More Rice' },
+        { id: 'cmd_change_qty', title: 'Change Qty' },
+        { id: 'cancel_draft', title: 'Cancel' },
+      ],
+      engine: params.engine,
+      sourceChannel,
+    });
+    return { reply, draft: next };
+  }
+
+  if (!next.paymentMethod) {
+    next.stage = 'awaiting_payment';
+    await repo.setDraft(tenant.id, phone, next);
+    const reply = await sendAndStoreReply({
+      tenant,
+      toPhone: phone,
+      header: 'Step 2 of 2 · Payment Mode',
+      content: `${prefix}${block}\n\nHow would you like to pay?`,
+      footer: 'Tap a button below',
+      buttons: [
+        { id: 'pay_upi', title: 'UPI / Online' },
+        { id: 'pay_cod', title: 'Cash on Delivery' },
+        { id: 'cancel_draft', title: 'Cancel' },
+      ],
+      engine: params.engine,
+      sourceChannel,
+    });
+    return { reply, draft: next };
+  }
+
+  next.stage = 'awaiting_confirm';
+  next.awaitingConfirmation = true;
+  await repo.setDraft(tenant.id, phone, next);
+  const reply = await sendAndStoreReply({
+    tenant,
+    toPhone: phone,
+    header: 'Confirm Your Order',
+    content: `${prefix}${block}\n\nReady to place this order for owner approval?`,
+    footer: 'PDF Bill + UPI QR arrives on approval',
+    buttons: [
+      { id: 'confirm_order', title: 'Confirm Order' },
+      { id: 'cmd_change_qty', title: 'Change Qty' },
+      { id: 'cancel_draft', title: 'Cancel' },
+    ],
+    engine: params.engine,
+    sourceChannel,
+  });
+  return { reply, draft: next };
 }
 
 async function handleOwnerMessage(
@@ -137,8 +343,6 @@ async function handleOwnerMessage(
   const started = Date.now();
   const text = (input.voiceTranscript || input.text || '').trim();
   const lower = text.toLowerCase();
-  const replies: ChatMessage[] = [];
-  const customerAlerts: ChatMessage[] = [];
   const driverAlerts: ChatMessage[] = [];
 
   await repo.addMessage(tenant.id, {
@@ -152,7 +356,6 @@ async function handleOwnerMessage(
       : null,
   });
 
-  // 1. Direct interactive button actions
   if (input.buttonId) {
     if (input.buttonId.startsWith('approve_')) {
       const orderId = input.buttonId.replace('approve_', '');
@@ -181,13 +384,12 @@ async function handleOwnerMessage(
     if (input.buttonId.startsWith('dispatch_')) {
       const orderId = input.buttonId.replace('dispatch_', '');
       const res = await dispatchOrderWorkflow({ tenant, orderId });
-      const msg = await repo.addMessage(tenant.id, {
-        phone: tenant.ownerPhone,
-        role: 'agent',
-        direction: 'outbound',
+      const msg = await sendAndStoreReply({
+        tenant,
+        toPhone: tenant.ownerPhone,
         content: `🚚 *#${res.order.orderNumber}* marked Out for Delivery!${res.driverMessage ? ` Alert sent to ${tenant.driverName || 'driver'}.` : ''}`,
-        messageType: 'text',
-        meta: { engine: 'system', orderId: res.order.id },
+        engine: 'system',
+        sourceChannel: input.sourceChannel,
       });
       return {
         latencyMs: Date.now() - started,
@@ -201,13 +403,12 @@ async function handleOwnerMessage(
     if (input.buttonId.startsWith('paid_')) {
       const orderId = input.buttonId.replace('paid_', '');
       const ord = await markPaidWorkflow(tenant, orderId);
-      const msg = await repo.addMessage(tenant.id, {
-        phone: tenant.ownerPhone,
-        role: 'agent',
-        direction: 'outbound',
-        content: `✅ *#${ord.orderNumber}* marked *PAID* (₹${ord.totalAmount.toLocaleString('en-IN')}). Customer thanked on WhatsApp.`,
-        messageType: 'text',
-        meta: { engine: 'system', orderId: ord.id },
+      const msg = await sendAndStoreReply({
+        tenant,
+        toPhone: tenant.ownerPhone,
+        content: `✅ *#${ord.orderNumber}* marked *PAID* (₹${ord.totalAmount.toLocaleString('en-IN')}). Customer notified.`,
+        engine: 'system',
+        sourceChannel: input.sourceChannel,
       });
       return {
         latencyMs: Date.now() - started,
@@ -225,7 +426,6 @@ async function handleOwnerMessage(
     repo.listOrders(tenant.id),
   ]);
 
-  // 2. Owner command: update stock
   if (lower.includes('stock')) {
     const product = matchProductInText(text, products);
     const numMatch = text.replace(/\b(10|25|50)\s*kg\b/gi, '').match(/\b(\d{1,4})\b/);
@@ -238,40 +438,31 @@ async function handleOwnerMessage(
         `Stock updated: ${product.name} (${product.unitLabel}) → ${newStock} bags`,
         { productId: product.id, stockQty: newStock }
       );
-      const msg = await repo.addMessage(tenant.id, {
-        phone: tenant.ownerPhone,
-        role: 'agent',
-        direction: 'outbound',
+      const msg = await sendAndStoreReply({
+        tenant,
+        toPhone: tenant.ownerPhone,
         content: `✅ Stock updated for *${product.name} (${product.unitLabel})*: *${newStock} bags*.`,
-        messageType: 'text',
-        meta: { engine: 'local-engine' },
-      });
-      return {
-        latencyMs: Date.now() - started,
         engine: 'local-engine',
-        replies: [msg],
-        ownerAlerts: [],
-        driverAlerts: [],
-      };
+        sourceChannel: input.sourceChannel,
+      });
+      return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [msg], ownerAlerts: [], driverAlerts };
     }
     const low = products.filter((p) => p.stockQty <= tenant.lowStockLimit);
     const content =
       low.length > 0
         ? `⚠️ *Low Stock Alert* (≤ ${tenant.lowStockLimit} bags):\n` +
           low.map((p) => `• *${p.name}* (${p.unitLabel}): ${p.stockQty} left`).join('\n')
-        : '✅ All rice varieties are comfortably stocked!';
-    const msg = await repo.addMessage(tenant.id, {
-      phone: tenant.ownerPhone,
-      role: 'agent',
-      direction: 'outbound',
+        : '✅ All rice varieties are well stocked!';
+    const msg = await sendAndStoreReply({
+      tenant,
+      toPhone: tenant.ownerPhone,
       content,
-      messageType: 'text',
-      meta: { engine: 'local-engine' },
+      engine: 'local-engine',
+      sourceChannel: input.sourceChannel,
     });
-    return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [msg], ownerAlerts: [], driverAlerts: [] };
+    return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [msg], ownerAlerts: [], driverAlerts };
   }
 
-  // 3. Owner command: update daily price (e.g., "Sona Masoori 25kg 1480 chey")
   const priceMatch = text.replace(/\b(10|25|50)\s*kg\b/gi, '').match(/\b(\d{3,5})\b/);
   const matchedProduct = matchProductInText(text, products);
   if (matchedProduct && priceMatch) {
@@ -290,98 +481,99 @@ async function handleOwnerMessage(
       `Rate updated: ${matchedProduct.name} (${matchedProduct.unitLabel}) → ₹${updated?.retailPrice} retail / ₹${updated?.wholesalePrice} wholesale`,
       { productId: matchedProduct.id }
     );
-    const msg = await repo.addMessage(tenant.id, {
-      phone: tenant.ownerPhone,
-      role: 'agent',
-      direction: 'outbound',
-      content: `✅ Daily rate updated!\n*${matchedProduct.name}* (${matchedProduct.unitLabel})\nRetail: *₹${updated?.retailPrice}*  |  Wholesale: *₹${updated?.wholesalePrice}*\n\nCustomers will now see the new rate immediately.`,
-      messageType: 'text',
-      meta: { engine: 'local-engine' },
+    const msg = await sendAndStoreReply({
+      tenant,
+      toPhone: tenant.ownerPhone,
+      content: `✅ Daily rate updated!\n*${matchedProduct.name}* (${matchedProduct.unitLabel})\nRetail: *₹${updated?.retailPrice}*  |  Wholesale: *₹${updated?.wholesalePrice}*`,
+      engine: 'local-engine',
+      sourceChannel: input.sourceChannel,
     });
-    return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [msg], ownerAlerts: [], driverAlerts: [] };
+    return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [msg], ownerAlerts: [], driverAlerts };
   }
 
-  // 4. Owner summary / pending payments / today orders
   if (/(today|summary|orders|pending|payment|report|hisab|entha|list)/i.test(lower)) {
-    const msg = await repo.addMessage(tenant.id, {
-      phone: tenant.ownerPhone,
-      role: 'agent',
-      direction: 'outbound',
+    const msg = await sendAndStoreReply({
+      tenant,
+      toPhone: tenant.ownerPhone,
       content: buildOwnerSummaryText(tenant, orders, products),
-      messageType: 'text',
-      meta: { engine: 'local-engine' },
+      engine: 'local-engine',
+      sourceChannel: input.sourceChannel,
     });
-    return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [msg], ownerAlerts: [], driverAlerts: [] };
+    return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [msg], ownerAlerts: [], driverAlerts };
   }
 
-  // 5. Fallback owner help
-  const help = await repo.addMessage(tenant.id, {
-    phone: tenant.ownerPhone,
-    role: 'agent',
-    direction: 'outbound',
+  const help = await sendAndStoreReply({
+    tenant,
+    toPhone: tenant.ownerPhone,
     content: [
       `Hi ${tenant.ownerName}! Try any owner command:`,
-      '• *Sona Masoori 25kg 1490 chey* (updates rate)',
-      '• *Basmati stock 50* (updates stock)',
-      '• *today orders* (live summary)',
-      '• *low stock* (alert check)',
+      '• Sona Masoori 25kg 1490 chey',
+      '• Basmati stock 50',
+      '• today orders',
+      '• low stock',
     ].join('\n'),
-    messageType: 'text',
-    meta: { engine: 'local-engine' },
+    engine: 'local-engine',
+    sourceChannel: input.sourceChannel,
   });
-  replies.push(help);
-  void customerAlerts;
-  return { latencyMs: Date.now() - started, engine: 'local-engine', replies, ownerAlerts: [], driverAlerts };
+  return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [help], ownerAlerts: [], driverAlerts };
 }
 
 async function runGeminiCustomerAgent(
   tenant: Tenant,
+  products: Product[],
   customerPhone: string,
   customerName: string | undefined,
+  history: ChatMessage[],
+  draft: ConversationDraft,
   text: string,
   input: InboundMessageInput
-): Promise<{ replyText: string; order?: InboundProcessResult['order']; ownerAlerts: ChatMessage[] } | null> {
+): Promise<{ replyText: string; order?: InboundProcessResult['order']; ownerAlerts: ChatMessage[]; draft: ConversationDraft } | null> {
   if (!isGeminiConfigured()) return null;
 
   try {
-    const products = await repo.listProducts(tenant.id);
     const customer = await repo.findOrCreateCustomer(tenant.id, {
       phone: customerPhone,
       name: customerName,
     });
-    const draft = await repo.getDraft(tenant.id, customerPhone);
     const ownerAlerts: ChatMessage[] = [];
     let createdOrder: InboundProcessResult['order'];
+    let latestDraft: ConversationDraft = { ...draft };
+
+    const recentTranscript = history
+      .slice(-10)
+      .map((m) => `${m.direction === 'inbound' ? 'Customer' : 'Assistant'}: ${m.content.replace(/\n+/g, ' ')}`)
+      .join('\n');
 
     const google = createGoogle({ apiKey: appConfig.geminiApiKey });
-
     const agent = new ToolLoopAgent({
       model: google(appConfig.geminiModel),
       stopWhen: isStepCount(3),
       providerOptions: {
-        google: {
-          thinkingConfig: {
-            thinkingBudget: 0,
-          },
-        },
+        google: { thinkingConfig: { thinkingBudget: 0 } },
       },
-      instructions: `${tenant.systemPrompt}\n\nBusiness: ${tenant.name} (${tenant.city}). Free delivery at ${tenant.freeDeliveryMinBags}+ bags (default fee ₹${tenant.defaultDeliveryFee}).\nCurrent catalog (ALREADY UP TO DATE — do NOT call any tool just to read prices/rates!):\n${products
-        .filter((p) => p.isActive)
-        .map(
-          (p) =>
-            `- id=${p.id} | ${p.name} (${p.unitLabel}) | Retail ₹${p.retailPrice} | Wholesale(${p.wholesaleMinQty}+) ₹${p.wholesalePrice} | Stock ${p.stockQty}`
-        )
-        .join('\n')}\nCurrent draft cart: ${JSON.stringify(draft)}.\nReply concisely (2–4 short lines max, crisp WhatsApp style, mirror user's language: Telugu, Tenglish, Hindi, or English). Only call save_order_draft when the buyer wants to order specific bags, and submit_order when they confirm.`,
+      instructions: `You are the friendly WhatsApp sales assistant for ${tenant.name} (${tenant.city}).
+STRICT RULES:
+1. NEVER mention internal IDs like "prod_sm25", "SKU", "draft", or JSON. Use real rice names only.
+2. Keep replies SHORT & crisp (2–4 short lines max, friendly natural Telugu/Tenglish/Hindi/English mirroring the customer).
+3. REMEMBER the conversation history and current cart below — never ask for something the customer already told you!
+4. Free delivery at ${tenant.freeDeliveryMinBags}+ bags (default ₹${tenant.defaultDeliveryFee} fee below).
+5. Always guide to the single next missing step (variety → qty → area → payment mode → confirm).
+
+Catalog:
+${products
+  .filter((p) => p.isActive)
+  .map(
+    (p) =>
+      `- ${p.name} (${p.unitLabel}) [internal_id=${p.id}]: Retail ₹${p.retailPrice}, Wholesale(${p.wholesaleMinQty}+) ₹${p.wholesalePrice}, Stock ${p.stockQty}`
+  )
+  .join('\n')}
+
+Current cart state: ${JSON.stringify(latestDraft)}
+Recent chat history:
+${recentTranscript || '(start of conversation)'}`,
       tools: {
-        get_catalog: tool({
-          description: 'Get the latest product catalog and prices',
-          inputSchema: z.object({}),
-          execute: async () => ({
-            products: await repo.listProducts(tenant.id),
-          }),
-        }),
         save_order_draft: tool({
-          description: 'Save or update the customer cart draft with items, area, or payment method',
+          description: 'Save/update cart items, deliveryArea, or paymentMethod (use internal_id internally only)',
           inputSchema: z.object({
             items: z
               .array(z.object({ productId: z.string(), qty: z.number().int().positive() }))
@@ -390,273 +582,56 @@ async function runGeminiCustomerAgent(
             paymentMethod: z.enum(['upi', 'cod']).optional(),
           }),
           execute: async (args) => {
-            const current = await repo.getDraft(tenant.id, customerPhone);
-            const next: ConversationDraft = {
-              ...current,
+            const cur = await repo.getDraft(tenant.id, customerPhone);
+            latestDraft = {
+              ...cur,
               ...(args.items ? { items: args.items } : {}),
               ...(args.deliveryArea ? { deliveryArea: args.deliveryArea } : {}),
               ...(args.paymentMethod ? { paymentMethod: args.paymentMethod } : {}),
               awaitingConfirmation: true,
             };
-            await repo.setDraft(tenant.id, customerPhone, next);
-            const freshProducts = await repo.listProducts(tenant.id);
-            return calculateQuote(tenant, freshProducts, next.items || []);
+            await repo.setDraft(tenant.id, customerPhone, latestDraft);
+            return calculateQuote(tenant, products, latestDraft.items || []);
           },
         }),
         submit_order: tool({
           description: 'Submit the confirmed order for owner approval',
           inputSchema: z.object({
-            paymentMethod: z.enum(['upi', 'cod']).default('upi'),
+            paymentMethod: z.enum(['upi', 'cod']).optional(),
           }),
           execute: async ({ paymentMethod }) => {
-            const current = await repo.getDraft(tenant.id, customerPhone);
-            if (!current.items || current.items.length === 0) {
-              return { error: 'Draft cart is empty' };
-            }
+            const cur = await repo.getDraft(tenant.id, customerPhone);
+            if (!cur.items || cur.items.length === 0) return { error: 'Cart is empty' };
             const res = await submitOrderAndAlertOwner({
               tenant,
               customer,
-              items: current.items,
-              paymentMethod: current.paymentMethod || paymentMethod,
-              deliveryArea: current.deliveryArea,
-              deliveryAddress: current.deliveryAddress,
-              deliveryLat: current.deliveryLat,
-              deliveryLng: current.deliveryLng,
+              items: cur.items,
+              paymentMethod: cur.paymentMethod || paymentMethod || 'upi',
+              deliveryArea: cur.deliveryArea,
+              deliveryAddress: cur.deliveryAddress,
+              deliveryLat: cur.deliveryLat,
+              deliveryLng: cur.deliveryLng,
               sourceChannel: input.sourceChannel,
             });
             createdOrder = res.order;
             ownerAlerts.push(res.ownerAlert);
+            latestDraft = {};
             await repo.setDraft(tenant.id, customerPhone, {});
-            return {
-              orderNumber: res.order.orderNumber,
-              totalAmount: res.order.totalAmount,
-              status: res.order.status,
-            };
+            return { orderNumber: res.order.orderNumber, totalAmount: res.order.totalAmount };
           },
         }),
       },
     });
 
     const promptText = input.voiceTranscript
-      ? `[Customer sent a voice note transcribed as]: ${input.voiceTranscript}`
+      ? `[Customer voice note]: ${input.voiceTranscript}`
       : text;
 
     const result = await agent.generate({ prompt: promptText });
-    return { replyText: result.text, order: createdOrder, ownerAlerts };
+    const cleaned = result.text.replace(/\bprod_[a-z0-9_]+\b/gi, 'rice').trim();
+    return { replyText: cleaned, order: createdOrder, ownerAlerts, draft: latestDraft };
   } catch (err) {
-    console.warn('[KaryaFlow] Gemini fallback to local engine:', err instanceof Error ? err.message : err);
-    return null;
-  }
-}
-
-async function runOpenRouterCustomerAgent(
-  tenant: Tenant,
-  customerPhone: string,
-  customerName: string | undefined,
-  text: string,
-  input: InboundMessageInput
-): Promise<{ replyText: string; order?: InboundProcessResult['order']; ownerAlerts: ChatMessage[] } | null> {
-  if (!isOpenRouterConfigured()) return null;
-
-  try {
-    const products = await repo.listProducts(tenant.id);
-    const customer = await repo.findOrCreateCustomer(tenant.id, {
-      phone: customerPhone,
-      name: customerName,
-    });
-    const draft = await repo.getDraft(tenant.id, customerPhone);
-    const ownerAlerts: ChatMessage[] = [];
-    let createdOrder: InboundProcessResult['order'];
-
-    const systemMsg = `${tenant.systemPrompt}\n\nBusiness: ${tenant.name} (${tenant.city}). Free delivery at ${tenant.freeDeliveryMinBags}+ bags (default fee ₹${tenant.defaultDeliveryFee}).\nCurrent catalog:\n${products
-      .filter((p) => p.isActive)
-      .map(
-        (p) =>
-          `- id=${p.id} | ${p.name} (${p.unitLabel}) | Retail ₹${p.retailPrice} | Wholesale(${p.wholesaleMinQty}+) ₹${p.wholesalePrice} | Stock ${p.stockQty}`
-      )
-      .join('\n')}\nCurrent draft cart: ${JSON.stringify(draft)}.\nReply concisely like a friendly WhatsApp message (mirror user's language: Telugu, Tenglish, Hindi, or English). Use tools to quote or submit orders.`;
-
-    const userContent: Array<Record<string, unknown>> = [
-      {
-        type: 'text',
-        text: input.voiceTranscript
-          ? `[Voice note transcribed as]: ${input.voiceTranscript}`
-          : text || 'Customer sent a voice note.',
-      },
-    ];
-    if (input.audioBase64) {
-      const fmt = (input.audioMimeType || 'audio/ogg').includes('mp3')
-        ? 'mp3'
-        : (input.audioMimeType || '').includes('wav')
-          ? 'wav'
-          : 'ogg';
-      userContent.push({
-        type: 'input_audio',
-        input_audio: { data: input.audioBase64, format: fmt },
-      });
-    }
-
-    const orMessages: Array<Record<string, unknown>> = [
-      { role: 'system', content: systemMsg },
-      { role: 'user', content: input.audioBase64 ? userContent : userContent[0].text },
-    ];
-
-    const tools = [
-      {
-        type: 'function',
-        function: {
-          name: 'get_catalog',
-          description: 'Get the latest product catalog and prices',
-          parameters: { type: 'object', properties: {} },
-        },
-      },
-      {
-        type: 'function',
-        function: {
-          name: 'save_order_draft',
-          description: 'Save or update the customer cart draft',
-          parameters: {
-            type: 'object',
-            properties: {
-              items: {
-                type: 'array',
-                items: {
-                  type: 'object',
-                  properties: {
-                    productId: { type: 'string' },
-                    qty: { type: 'integer' },
-                  },
-                  required: ['productId', 'qty'],
-                },
-              },
-              deliveryArea: { type: 'string' },
-              paymentMethod: { type: 'string', enum: ['upi', 'cod'] },
-            },
-          },
-        },
-      },
-      {
-        type: 'function',
-        function: {
-          name: 'submit_order',
-          description: 'Submit the confirmed order for owner approval',
-          parameters: {
-            type: 'object',
-            properties: {
-              paymentMethod: { type: 'string', enum: ['upi', 'cod'] },
-            },
-          },
-        },
-      },
-    ];
-
-    for (let step = 0; step < 4; step++) {
-      const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${appConfig.openrouterApiKey}`,
-          'Content-Type': 'application/json',
-          'HTTP-Referer': appConfig.appUrl,
-          'X-Title': 'KaryaFlow WhatsApp Agents',
-        },
-        body: JSON.stringify({
-          model: appConfig.openrouterModel,
-          messages: orMessages,
-          tools,
-        }),
-      });
-      if (!res.ok) {
-        console.warn('[KaryaFlow] OpenRouter HTTP error:', res.status);
-        return null;
-      }
-      const data = (await res.json()) as {
-        choices?: Array<{
-          message?: {
-            role?: string;
-            content?: string | null;
-            tool_calls?: Array<{
-              id: string;
-              function: { name: string; arguments: string };
-            }>;
-          };
-        }>;
-      };
-      const assistantMsg = data.choices?.[0]?.message;
-      if (!assistantMsg) return null;
-
-      if (!assistantMsg.tool_calls || assistantMsg.tool_calls.length === 0) {
-        return {
-          replyText: (assistantMsg.content || '').trim() || 'How can I help with your order today?',
-          order: createdOrder,
-          ownerAlerts,
-        };
-      }
-
-      orMessages.push(assistantMsg);
-      for (const tc of assistantMsg.tool_calls) {
-        let args: Record<string, unknown> = {};
-        try {
-          args = JSON.parse(tc.function.arguments || '{}') as Record<string, unknown>;
-        } catch {
-          args = {};
-        }
-        let toolOutput: unknown = {};
-        if (tc.function.name === 'get_catalog') {
-          toolOutput = { products: await repo.listProducts(tenant.id) };
-        } else if (tc.function.name === 'save_order_draft') {
-          const current = await repo.getDraft(tenant.id, customerPhone);
-          const next: ConversationDraft = {
-            ...current,
-            ...(Array.isArray(args.items)
-              ? { items: args.items as ConversationDraft['items'] }
-              : {}),
-            ...(typeof args.deliveryArea === 'string' ? { deliveryArea: args.deliveryArea } : {}),
-            ...(args.paymentMethod === 'upi' || args.paymentMethod === 'cod'
-              ? { paymentMethod: args.paymentMethod }
-              : {}),
-            awaitingConfirmation: true,
-          };
-          await repo.setDraft(tenant.id, customerPhone, next);
-          const freshProducts = await repo.listProducts(tenant.id);
-          toolOutput = calculateQuote(tenant, freshProducts, next.items || []);
-        } else if (tc.function.name === 'submit_order') {
-          const current = await repo.getDraft(tenant.id, customerPhone);
-          if (!current.items || current.items.length === 0) {
-            toolOutput = { error: 'Draft cart is empty' };
-          } else {
-            const payMode: PaymentMethod =
-              args.paymentMethod === 'cod' ? 'cod' : current.paymentMethod || 'upi';
-            const submitted = await submitOrderAndAlertOwner({
-              tenant,
-              customer,
-              items: current.items,
-              paymentMethod: payMode,
-              deliveryArea: current.deliveryArea,
-              deliveryAddress: current.deliveryAddress,
-              deliveryLat: current.deliveryLat,
-              deliveryLng: current.deliveryLng,
-              sourceChannel: input.sourceChannel,
-            });
-            createdOrder = submitted.order;
-            ownerAlerts.push(submitted.ownerAlert);
-            await repo.setDraft(tenant.id, customerPhone, {});
-            toolOutput = {
-              orderNumber: submitted.order.orderNumber,
-              totalAmount: submitted.order.totalAmount,
-              status: submitted.order.status,
-            };
-          }
-        }
-        orMessages.push({
-          role: 'tool',
-          tool_call_id: tc.id,
-          content: JSON.stringify(toolOutput),
-        });
-      }
-    }
-    return null;
-  } catch (err) {
-    console.warn('[KaryaFlow] OpenRouter fallback:', err instanceof Error ? err.message : err);
+    console.warn('[KaryaFlow] Gemini fallback:', err instanceof Error ? err.message : err);
     return null;
   }
 }
@@ -668,24 +643,26 @@ export async function processInboundMessage(
   const tenant = await repo.getTenant(input.tenantId);
   if (!tenant) throw new Error(`Tenant not found: ${input.tenantId}`);
 
-  // Route Owner messages to Owner Desk workflow
   if (input.fromPhone === tenant.ownerPhone) {
     return handleOwnerMessage(tenant, input);
   }
 
-  const products = await repo.listProducts(tenant.id);
-  const customer = await repo.findOrCreateCustomer(tenant.id, {
-    phone: input.fromPhone,
-    name: input.fromName,
-    area: input.location?.label,
-    lat: input.location?.lat,
-    lng: input.location?.lng,
-  });
+  const [products, customer, priorHistory] = await Promise.all([
+    repo.listProducts(tenant.id),
+    repo.findOrCreateCustomer(tenant.id, {
+      phone: input.fromPhone,
+      name: input.fromName,
+      area: input.location?.label,
+      lat: input.location?.lat,
+      lng: input.location?.lng,
+    }),
+    repo.listMessages(tenant.id, input.fromPhone),
+  ]);
 
   const rawText = (input.voiceTranscript || input.text || '').trim();
-  const lower = rawText.toLowerCase();
+  const lower = normalizeTypoText(rawText);
 
-  // Save inbound customer message
+  // Store inbound customer message immediately (persisted in Supabase!)
   await repo.addMessage(tenant.id, {
     phone: customer.phone,
     role: 'customer',
@@ -693,10 +670,9 @@ export async function processInboundMessage(
     content:
       input.messageType === 'location' && input.location
         ? `📍 ${input.location.label || `${input.location.lat.toFixed(4)}, ${input.location.lng.toFixed(4)}`}`
-        : input.buttonId
-          ? rawText || input.buttonId
-          : rawText,
-    messageType: input.messageType || (input.voiceTranscript ? 'voice' : input.buttonId ? 'interactive' : 'text'),
+        : rawText || input.buttonId || '',
+    messageType:
+      input.messageType || (input.voiceTranscript ? 'voice' : input.buttonId ? 'interactive' : 'text'),
     meta: {
       ...(input.voiceTranscript
         ? { transcribedFromVoice: true, voiceDurationSec: input.voiceDurationSec || 5 }
@@ -707,7 +683,20 @@ export async function processInboundMessage(
 
   let draft = await repo.getDraft(tenant.id, customer.phone);
 
-  // 1. Handle location pin drop immediately
+  // ── 0. Handle stickers / images politely ──────────────────────────────────
+  if (rawText === '[sticker]' || rawText === '[image]') {
+    const reply = await sendAndStoreReply({
+      tenant,
+      toPhone: customer.phone,
+      content: 'Thanks! Tap a button below or type the rice variety & bag count (e.g. *2 bags Sona Masoori 25kg*).',
+      buttons: buttonsForDraftStage(draft),
+      engine: 'system',
+      sourceChannel: input.sourceChannel,
+    });
+    return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
+  }
+
+  // ── 1. Location pin drop ──────────────────────────────────────────────────
   if (input.messageType === 'location' && input.location) {
     draft = {
       ...draft,
@@ -716,50 +705,199 @@ export async function processInboundMessage(
       deliveryLat: input.location.lat,
       deliveryLng: input.location.lng,
     };
-    await repo.setDraft(tenant.id, customer.phone, draft);
-
     if (draft.items && draft.items.length > 0) {
-      const { text: summaryText } = formatDraftQuoteMessage(tenant, products, draft);
-      const reply = await repo.addMessage(tenant.id, {
+      const { reply } = await advanceCartReply({
+        tenant,
+        products,
         phone: customer.phone,
-        role: 'agent',
-        direction: 'outbound',
-        content: `📍 Delivery pin saved (*${draft.deliveryArea}*)!\n\n${summaryText}`,
-        messageType: 'interactive',
-        meta: {
-          engine: 'local-engine',
-          buttons: [
-            { id: 'confirm_order_upi', title: 'Confirm (UPI)' },
-            { id: 'confirm_order_cod', title: 'Confirm (COD)' },
-            { id: 'cancel_draft', title: 'Cancel' },
-          ],
-        },
-      });
-      await sendWhatsAppCloudMessage({
-        to: customer.phone,
-        body: reply.content,
-        buttons: reply.meta?.buttons,
+        draft,
+        prefix: `📍 Pin saved: *${draft.deliveryArea}*`,
+        engine: 'local-engine',
+        sourceChannel: input.sourceChannel,
       });
       return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
     }
-
-    const reply = await repo.addMessage(tenant.id, {
-      phone: customer.phone,
-      role: 'agent',
-      direction: 'outbound',
-      content: `📍 Delivery location saved: *${draft.deliveryArea}*.\nNow send the rice variety & bag count (e.g. _"6 bags Sona Masoori 25kg"_ or a voice note)!`,
-      messageType: 'text',
-      meta: { engine: 'local-engine' },
+    await repo.setDraft(tenant.id, customer.phone, draft);
+    const reply = await sendAndStoreReply({
+      tenant,
+      toPhone: customer.phone,
+      content: `📍 Delivery location saved: *${draft.deliveryArea}*.\n\nTap *Rice Rates* below to pick your bags!`,
+      buttons: [
+        { id: 'cmd_catalog', title: 'Rice Rates' },
+        { id: 'cmd_sample_order', title: 'Quick Order' },
+      ],
+      engine: 'local-engine',
+      sourceChannel: input.sourceChannel,
     });
     return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
   }
 
-  // 2. Handle interactive Confirm / Cancel buttons cleanly
+  // ── 2. Interactive button & list-menu handlers (instant, zero ambiguity!) ─
+  if (input.buttonId === 'cancel_draft' || /^(cancel|reset|stop|vaddu)\b/i.test(lower)) {
+    await repo.setDraft(tenant.id, customer.phone, {});
+    const reply = await sendAndStoreReply({
+      tenant,
+      toPhone: customer.phone,
+      content: 'Order cleared. Tap *Rice Rates* anytime to start a fresh order!',
+      buttons: [
+        { id: 'cmd_catalog', title: 'Rice Rates' },
+        { id: 'cmd_sample_order', title: 'Quick Order' },
+        { id: 'cmd_my_orders', title: 'My Orders' },
+      ],
+      engine: 'local-engine',
+      sourceChannel: input.sourceChannel,
+    });
+    return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
+  }
+
+  if (input.buttonId === 'cmd_catalog') {
+    const reply = await sendAndStoreReply({
+      tenant,
+      toPhone: customer.phone,
+      header: `${tenant.name}`,
+      content: `Tap *Choose Rice* below to browse today's fresh bag rates.\n\n🚚 Free delivery on *${tenant.freeDeliveryMinBags}+ bags* in ${tenant.city}.`,
+      footer: 'Retail & Wholesale tiers apply automatically',
+      listMenu: buildCatalogListMenu(products),
+      engine: 'local-engine',
+      sourceChannel: input.sourceChannel,
+    });
+    return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
+  }
+
+  if (input.buttonId === 'cmd_my_orders') {
+    const allOrders = await repo.listOrders(tenant.id);
+    const mine = allOrders.filter((o) => o.customerPhone === customer.phone).slice(0, 3);
+    const content =
+      mine.length > 0
+        ? `📦 *Your Recent Orders*\n\n` +
+          mine
+            .map(
+              (o) =>
+                `• *#${o.orderNumber}* — ₹${o.totalAmount.toLocaleString('en-IN')}\n  Status: *${o.status.replace(/_/g, ' ').toUpperCase()}* · ${o.paymentMethod.toUpperCase()} (${o.paymentStatus})`
+            )
+            .join('\n\n')
+        : 'You have no orders yet. Tap *Rice Rates* to place your first order!';
+    const reply = await sendAndStoreReply({
+      tenant,
+      toPhone: customer.phone,
+      content,
+      buttons: [
+        { id: 'cmd_catalog', title: 'Rice Rates' },
+        { id: 'cmd_sample_order', title: 'Quick Order' },
+      ],
+      engine: 'local-engine',
+      sourceChannel: input.sourceChannel,
+    });
+    return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
+  }
+
+  if (input.buttonId === 'cmd_change_qty') {
+    const firstId = draft.items?.[0]?.productId || draft.pendingProductId;
+    const p = products.find((x) => x.id === firstId) || products[0];
+    draft = { ...draft, pendingProductId: p.id, stage: 'awaiting_qty' };
+    await repo.setDraft(tenant.id, customer.phone, draft);
+    const reply = await sendAndStoreReply({
+      tenant,
+      toPhone: customer.phone,
+      content: `How many bags of *${p.name} (${p.unitLabel})*?\nRetail ₹${p.retailPrice} · Wholesale (${p.wholesaleMinQty}+): ₹${p.wholesalePrice}`,
+      buttons: [
+        { id: 'qty_1', title: '1 Bag' },
+        { id: 'qty_2', title: '2 Bags' },
+        { id: 'qty_5', title: '5 Bags (Wholesale)' },
+      ],
+      engine: 'local-engine',
+      sourceChannel: input.sourceChannel,
+    });
+    return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
+  }
+
+  if (input.buttonId?.startsWith('pick_')) {
+    const pid = input.buttonId.replace('pick_', '');
+    const p = products.find((x) => x.id === pid);
+    if (p) {
+      draft = { ...draft, pendingProductId: p.id, stage: 'awaiting_qty' };
+      await repo.setDraft(tenant.id, customer.phone, draft);
+      const reply = await sendAndStoreReply({
+        tenant,
+        toPhone: customer.phone,
+        header: `${p.name} (${p.unitLabel})`,
+        content: `Retail: *₹${p.retailPrice}/bag*\nWholesale (${p.wholesaleMinQty}+ bags): *₹${p.wholesalePrice}/bag*\nIn stock: ${p.stockQty} bags\n\nTap quantity below or type a number:`,
+        buttons: [
+          { id: 'qty_1', title: '1 Bag' },
+          { id: 'qty_2', title: '2 Bags' },
+          { id: 'qty_5', title: '5 Bags (Wholesale)' },
+        ],
+        engine: 'local-engine',
+        sourceChannel: input.sourceChannel,
+      });
+      return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
+    }
+  }
+
+  if (input.buttonId?.startsWith('qty_')) {
+    const qty = Number(input.buttonId.replace('qty_', '')) || 1;
+    const targetId = draft.pendingProductId || draft.items?.[0]?.productId || products[0].id;
+    const p = products.find((x) => x.id === targetId);
+    if (p) {
+      const nextItems = [...(draft.items || [])];
+      const idx = nextItems.findIndex((i) => i.productId === p.id);
+      if (idx >= 0) nextItems[idx] = { productId: p.id, qty };
+      else nextItems.push({ productId: p.id, qty });
+      draft = { ...draft, items: nextItems, pendingProductId: undefined };
+      const { reply } = await advanceCartReply({
+        tenant,
+        products,
+        phone: customer.phone,
+        draft,
+        prefix: `✅ Added ${qty}× *${p.name} (${p.unitLabel})*`,
+        engine: 'local-engine',
+        sourceChannel: input.sourceChannel,
+      });
+      return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
+    }
+  }
+
+  if (input.buttonId === 'cmd_sample_order') {
+    const sona = products.find((p) => p.sku === 'SM-OLD-25') || products[0];
+    draft = {
+      ...draft,
+      items: [{ productId: sona.id, qty: 6 }],
+      pendingProductId: undefined,
+    };
+    const { reply } = await advanceCartReply({
+      tenant,
+      products,
+      phone: customer.phone,
+      draft,
+      prefix: `🛒 Quick wholesale pick added: 6× *${sona.name} (${sona.unitLabel})*`,
+      engine: 'local-engine',
+      sourceChannel: input.sourceChannel,
+    });
+    return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
+  }
+
+  if (input.buttonId === 'pay_upi' || input.buttonId === 'pay_cod') {
+    draft = {
+      ...draft,
+      paymentMethod: input.buttonId === 'pay_cod' ? 'cod' : 'upi',
+    };
+    if (draft.items && draft.items.length > 0) {
+      const { reply } = await advanceCartReply({
+        tenant,
+        products,
+        phone: customer.phone,
+        draft,
+        engine: 'local-engine',
+        sourceChannel: input.sourceChannel,
+      });
+      return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
+    }
+  }
+
   if (
     input.buttonId === 'confirm_order_upi' ||
     input.buttonId === 'confirm_order_cod' ||
-    input.buttonId === 'confirm_order' ||
-    (draft.awaitingConfirmation && /^(yes|confirm|ok|okay|done|chey|ha|avunu)\b/i.test(lower))
+    input.buttonId === 'confirm_order'
   ) {
     if (draft.items && draft.items.length > 0) {
       const paymentMethod: PaymentMethod =
@@ -767,7 +905,7 @@ export async function processInboundMessage(
           ? 'cod'
           : input.buttonId === 'confirm_order_upi'
             ? 'upi'
-            : detectPaymentMethod(rawText) || draft.paymentMethod || 'upi';
+            : draft.paymentMethod || 'upi';
 
       const res = await submitOrderAndAlertOwner({
         tenant,
@@ -778,7 +916,7 @@ export async function processInboundMessage(
         deliveryAddress: draft.deliveryAddress || customer.address,
         deliveryLat: draft.deliveryLat ?? customer.lat,
         deliveryLng: draft.deliveryLng ?? customer.lng,
-        notes: input.voiceTranscript ? 'Ordered via Telugu/Tenglish voice note' : null,
+        notes: input.voiceTranscript ? 'Ordered via voice note' : null,
         sourceChannel: input.sourceChannel,
       });
       await repo.setDraft(tenant.id, customer.phone, {});
@@ -793,205 +931,273 @@ export async function processInboundMessage(
     }
   }
 
-  if (input.buttonId === 'cancel_draft' || /^(cancel|reset|stop|vaddu)\b/i.test(lower)) {
-    await repo.setDraft(tenant.id, customer.phone, {});
-    const reply = await repo.addMessage(tenant.id, {
-      phone: customer.phone,
-      role: 'agent',
-      direction: 'outbound',
-      content: 'Order draft cleared. Message anytime to see today’s rice rates!',
-      messageType: 'text',
-      meta: { engine: 'local-engine' },
-    });
-    await sendWhatsAppCloudMessage({ to: customer.phone, body: reply.content });
-    return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
-  }
-
-  if (input.buttonId === 'cmd_catalog') {
-    const reply = await repo.addMessage(tenant.id, {
-      phone: customer.phone,
-      role: 'agent',
-      direction: 'outbound',
-      content: formatCatalogText(tenant, products),
-      messageType: 'text',
-      meta: { engine: 'local-engine' },
-    });
-    await sendWhatsAppCloudMessage({ to: customer.phone, body: reply.content });
-    return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
-  }
-
-  // 3. Try live Vercel AI SDK + Gemini, then OpenRouter when configured
-  if (input.buttonId !== 'cmd_sample_order') {
-    if (isGeminiConfigured()) {
-      const aiRes = await runGeminiCustomerAgent(tenant, customer.phone, customer.name, rawText, input);
-      if (aiRes) {
-        const reply = aiRes.order
-          ? (await repo.listMessages(tenant.id, customer.phone)).slice(-1)[0]
-          : await repo.addMessage(tenant.id, {
-              phone: customer.phone,
-              role: 'agent',
-              direction: 'outbound',
-              content: aiRes.replyText,
-              messageType: 'text',
-              meta: { engine: 'gemini' },
-            });
-        await sendWhatsAppCloudMessage({ to: customer.phone, body: reply.content });
-        return {
-          latencyMs: Date.now() - started,
-          engine: 'gemini',
-          replies: [reply],
-          ownerAlerts: aiRes.ownerAlerts,
-          driverAlerts: [],
-          order: aiRes.order,
-        };
-      }
-    }
-    if (isOpenRouterConfigured()) {
-      const orRes = await runOpenRouterCustomerAgent(tenant, customer.phone, customer.name, rawText, input);
-      if (orRes) {
-        const reply = orRes.order
-          ? (await repo.listMessages(tenant.id, customer.phone)).slice(-1)[0]
-          : await repo.addMessage(tenant.id, {
-              phone: customer.phone,
-              role: 'agent',
-              direction: 'outbound',
-              content: orRes.replyText,
-              messageType: 'text',
-              meta: { engine: 'openrouter' },
-            });
-        await sendWhatsAppCloudMessage({ to: customer.phone, body: reply.content });
-        return {
-          latencyMs: Date.now() - started,
-          engine: 'openrouter',
-          replies: [reply],
-          ownerAlerts: orRes.ownerAlerts,
-          driverAlerts: [],
-          order: orRes.order,
-        };
-      }
-    }
-  }
-
-  // 4. Local Multilingual Parser Engine (transparent fallback when no Gemini key)
-  if (input.buttonId === 'cmd_sample_order') {
-    const sona = products.find((p) => p.sku === 'SM-OLD-25') || products[0];
-    draft = {
-      ...draft,
-      items: [{ productId: sona.id, qty: 6 }],
-      deliveryArea: draft.deliveryArea || customer.area || 'Kukatpally (KPHB)',
-      paymentMethod: 'upi',
-      awaitingConfirmation: true,
-    };
-    await repo.setDraft(tenant.id, customer.phone, draft);
-    const { text: summaryText } = formatDraftQuoteMessage(tenant, products, draft);
-    const reply = await repo.addMessage(tenant.id, {
-      phone: customer.phone,
-      role: 'agent',
-      direction: 'outbound',
-      content: summaryText,
-      messageType: 'interactive',
-      meta: {
-        engine: 'local-engine',
-        buttons: [
-          { id: 'confirm_order_upi', title: 'Confirm (UPI)' },
-          { id: 'confirm_order_cod', title: 'Confirm (COD)' },
-          { id: 'cancel_draft', title: 'Cancel' },
-        ],
-      },
-    });
-    await sendWhatsAppCloudMessage({
-      to: customer.phone,
-      body: reply.content,
-      buttons: reply.meta?.buttons,
-    });
-    return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
-  }
-
+  // ── 3. Deterministic State-Machine First (NEVER loses cart or asks prod_sm25!) ─
   const matchedProduct = matchProductInText(rawText, products);
+  const explicitQty = parseExplicitQuantity(rawText);
   const detectedArea = detectHyderabadArea(rawText);
   const detectedPayment = detectPaymentMethod(rawText);
 
-  if (matchedProduct) {
-    const qty = parseQuantity(rawText);
-    const nextItems = [...(draft.items || [])];
-    const existingIdx = nextItems.findIndex((i) => i.productId === matchedProduct.id);
-    if (existingIdx >= 0) nextItems[existingIdx] = { productId: matchedProduct.id, qty };
-    else nextItems.push({ productId: matchedProduct.id, qty });
+  // 3a. Payment reply ("Online" / "UPI" / "COD" / "Cash") when cart exists!
+  if (detectedPayment && draft.items && draft.items.length > 0) {
+    draft = { ...draft, paymentMethod: detectedPayment };
+    if (detectedArea) {
+      draft.deliveryArea = detectedArea.label;
+      draft.deliveryLat = detectedArea.lat;
+      draft.deliveryLng = detectedArea.lng;
+    }
+    const { reply } = await advanceCartReply({
+      tenant,
+      products,
+      phone: customer.phone,
+      draft,
+      prefix: `💳 Payment set to *${detectedPayment === 'upi' ? 'UPI / Online' : 'Cash on Delivery'}*`,
+      engine: 'local-engine',
+      sourceChannel: input.sourceChannel,
+    });
+    return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
+  }
 
+  // 3b. Confirmation reply ("Yes" / "Ok" / "Confirm" / "Chey") when cart is ready!
+  if (isAffirmative(rawText) && draft.items && draft.items.length > 0) {
+    if (!draft.deliveryArea && !draft.deliveryLat) {
+      const { reply } = await advanceCartReply({
+        tenant,
+        products,
+        phone: customer.phone,
+        draft,
+        engine: 'local-engine',
+        sourceChannel: input.sourceChannel,
+      });
+      return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
+    }
+    if (!draft.paymentMethod) {
+      const { reply } = await advanceCartReply({
+        tenant,
+        products,
+        phone: customer.phone,
+        draft,
+        engine: 'local-engine',
+        sourceChannel: input.sourceChannel,
+      });
+      return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
+    }
+    const res = await submitOrderAndAlertOwner({
+      tenant,
+      customer,
+      items: draft.items,
+      paymentMethod: draft.paymentMethod,
+      deliveryArea: draft.deliveryArea || customer.area,
+      deliveryAddress: draft.deliveryAddress || customer.address,
+      deliveryLat: draft.deliveryLat ?? customer.lat,
+      deliveryLng: draft.deliveryLng ?? customer.lng,
+      notes: input.voiceTranscript ? 'Ordered via voice note' : null,
+      sourceChannel: input.sourceChannel,
+    });
+    await repo.setDraft(tenant.id, customer.phone, {});
+    return {
+      latencyMs: Date.now() - started,
+      engine: 'local-engine',
+      replies: [res.customerReply],
+      ownerAlerts: [res.ownerAlert],
+      driverAlerts: [],
+      order: res.order,
+    };
+  }
+
+  // 3c. Product mentioned (handles "6 bags Sona Masoori 25kg", "Sona masoori 2tkg", "2 basmati Uppal")
+  if (matchedProduct) {
+    if (explicitQty) {
+      const nextItems = [...(draft.items || [])];
+      const idx = nextItems.findIndex((i) => i.productId === matchedProduct.id);
+      if (idx >= 0) nextItems[idx] = { productId: matchedProduct.id, qty: explicitQty };
+      else nextItems.push({ productId: matchedProduct.id, qty: explicitQty });
+      draft = {
+        ...draft,
+        items: nextItems,
+        pendingProductId: undefined,
+        ...(detectedArea ? { deliveryArea: detectedArea.label, deliveryLat: detectedArea.lat, deliveryLng: detectedArea.lng } : {}),
+        ...(detectedPayment ? { paymentMethod: detectedPayment } : {}),
+      };
+      const { reply } = await advanceCartReply({
+        tenant,
+        products,
+        phone: customer.phone,
+        draft,
+        prefix: `${input.voiceTranscript ? `🎙️ _"${input.voiceTranscript}"_\n` : ''}✅ Added ${explicitQty}× *${matchedProduct.name} (${matchedProduct.unitLabel})*`,
+        engine: 'local-engine',
+        sourceChannel: input.sourceChannel,
+      });
+      return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
+    }
+
+    // Product mentioned WITHOUT qty → ask qty with 1/2/5 Bag buttons!
     draft = {
       ...draft,
-      items: nextItems,
-      deliveryArea: detectedArea?.label || draft.deliveryArea,
-      deliveryLat: detectedArea?.lat ?? draft.deliveryLat,
-      deliveryLng: detectedArea?.lng ?? draft.deliveryLng,
-      paymentMethod: detectedPayment || draft.paymentMethod || 'upi',
-      awaitingConfirmation: true,
+      pendingProductId: matchedProduct.id,
+      stage: 'awaiting_qty',
+      ...(detectedArea ? { deliveryArea: detectedArea.label, deliveryLat: detectedArea.lat, deliveryLng: detectedArea.lng } : {}),
+      ...(detectedPayment ? { paymentMethod: detectedPayment } : {}),
     };
     await repo.setDraft(tenant.id, customer.phone, draft);
-
-    const { text: summaryText } = formatDraftQuoteMessage(tenant, products, draft);
-    const reply = await repo.addMessage(tenant.id, {
-      phone: customer.phone,
-      role: 'agent',
-      direction: 'outbound',
-      content: `${input.voiceTranscript ? `🎙️ _Heard:_ "${input.voiceTranscript}"\n\n` : ''}${summaryText}`,
-      messageType: 'interactive',
-      meta: {
-        engine: 'local-engine',
-        buttons: [
-          { id: 'confirm_order_upi', title: 'Confirm (UPI)' },
-          { id: 'confirm_order_cod', title: 'Confirm (COD)' },
-          { id: 'cancel_draft', title: 'Cancel' },
-        ],
-      },
-    });
-    await sendWhatsAppCloudMessage({
-      to: customer.phone,
-      body: reply.content,
-      buttons: reply.meta?.buttons,
-    });
-    return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
-  }
-
-  if (/(rate|price|catalog|list|menu|variet|entha|cost|రేట్|ధర|బియ్యం)/i.test(lower)) {
-    const reply = await repo.addMessage(tenant.id, {
-      phone: customer.phone,
-      role: 'agent',
-      direction: 'outbound',
-      content: formatCatalogText(tenant, products),
-      messageType: 'interactive',
-      meta: {
-        engine: 'local-engine',
-        buttons: [{ id: 'cmd_sample_order', title: 'Order 6 Sona 25kg' }],
-      },
-    });
-    await sendWhatsAppCloudMessage({
-      to: customer.phone,
-      body: reply.content,
-      buttons: reply.meta?.buttons,
-    });
-    return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
-  }
-
-  // Greeting / default guidance
-  const reply = await repo.addMessage(tenant.id, {
-    phone: customer.phone,
-    role: 'agent',
-    direction: 'outbound',
-    content: `${tenant.greeting}\n\nTry:\n• *"6 bags Sona Masoori 25kg Kukatpally"*\n• *"2 bags HMT 25kg COD Madhapur"*\n• Tap *Today's Rates* below`,
-    messageType: 'interactive',
-    meta: {
-      engine: 'local-engine',
+    const reply = await sendAndStoreReply({
+      tenant,
+      toPhone: customer.phone,
+      header: `${matchedProduct.name} (${matchedProduct.unitLabel})`,
+      content: `Retail: *₹${matchedProduct.retailPrice}/bag*\nWholesale (${matchedProduct.wholesaleMinQty}+ bags): *₹${matchedProduct.wholesalePrice}/bag*\nIn stock: ${matchedProduct.stockQty} bags\n\nHow many bags do you need?`,
       buttons: [
-        { id: 'cmd_catalog', title: "Today's Rates" },
-        { id: 'cmd_sample_order', title: '6 Sona 25kg' },
+        { id: 'qty_1', title: '1 Bag' },
+        { id: 'qty_2', title: '2 Bags' },
+        { id: 'qty_5', title: '5 Bags (Wholesale)' },
       ],
-    },
-  });
-  await sendWhatsAppCloudMessage({
-    to: customer.phone,
-    body: reply.content,
-    buttons: reply.meta?.buttons,
+      engine: 'local-engine',
+      sourceChannel: input.sourceChannel,
+    });
+    return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
+  }
+
+  // 3d. Quantity reply ("Nak 2 bags kavali" or "2") when pendingProductId or single cart item exists!
+  if (explicitQty && (draft.pendingProductId || draft.stage === 'awaiting_qty')) {
+    const pid = draft.pendingProductId || draft.items?.[0]?.productId || products[0].id;
+    const p = products.find((x) => x.id === pid);
+    if (p) {
+      const nextItems = [...(draft.items || [])];
+      const idx = nextItems.findIndex((i) => i.productId === p.id);
+      if (idx >= 0) nextItems[idx] = { productId: p.id, qty: explicitQty };
+      else nextItems.push({ productId: p.id, qty: explicitQty });
+      draft = {
+        ...draft,
+        items: nextItems,
+        pendingProductId: undefined,
+        ...(detectedArea ? { deliveryArea: detectedArea.label, deliveryLat: detectedArea.lat, deliveryLng: detectedArea.lng } : {}),
+        ...(detectedPayment ? { paymentMethod: detectedPayment } : {}),
+      };
+      const { reply } = await advanceCartReply({
+        tenant,
+        products,
+        phone: customer.phone,
+        draft,
+        prefix: `✅ Added ${explicitQty}× *${p.name} (${p.unitLabel})*`,
+        engine: 'local-engine',
+        sourceChannel: input.sourceChannel,
+      });
+      return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
+    }
+  }
+
+  // 3e. Quantity without knowing variety yet ("2 bags kavali") -> show List Menu!
+  if (explicitQty && !draft.items?.length && !draft.pendingProductId) {
+    draft = { ...draft, pendingQty: explicitQty };
+    await repo.setDraft(tenant.id, customer.phone, draft);
+    const reply = await sendAndStoreReply({
+      tenant,
+      toPhone: customer.phone,
+      header: `Which rice for ${explicitQty} bag${explicitQty > 1 ? 's' : ''}?`,
+      content: `Got it — *${explicitQty} bag${explicitQty > 1 ? 's' : ''}*! Tap *Choose Rice* below to pick your variety:`,
+      listMenu: buildCatalogListMenu(products),
+      engine: 'local-engine',
+      sourceChannel: input.sourceChannel,
+    });
+    return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
+  }
+
+  // 3f. Delivery area reply ("Uppal, Hyderabad") when cart exists!
+  if ((detectedArea || draft.stage === 'awaiting_area') && draft.items && draft.items.length > 0 && rawText.length >= 3 && rawText.length <= 80 && !/(rate|price|hi|hello)/i.test(lower)) {
+    draft = {
+      ...draft,
+      deliveryArea: detectedArea?.label || rawText,
+      deliveryLat: detectedArea?.lat ?? draft.deliveryLat,
+      deliveryLng: detectedArea?.lng ?? draft.deliveryLng,
+    };
+    const { reply } = await advanceCartReply({
+      tenant,
+      products,
+      phone: customer.phone,
+      draft,
+      prefix: `📍 Delivery area saved: *${draft.deliveryArea}*`,
+      engine: 'local-engine',
+      sourceChannel: input.sourceChannel,
+    });
+    return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
+  }
+
+  // 3g. Asking for rates / catalog / menu -> REAL interactive WhatsApp List Menu!
+  if (/(rate|price|catalog|list|menu|variet|entha|cost|రేట్|ధర|బియ్యం)/i.test(lower)) {
+    const reply = await sendAndStoreReply({
+      tenant,
+      toPhone: customer.phone,
+      header: tenant.name,
+      content: formatCatalogText(tenant, products),
+      footer: 'Tap Choose Rice below to order',
+      listMenu: buildCatalogListMenu(products),
+      engine: 'local-engine',
+      sourceChannel: input.sourceChannel,
+    });
+    return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
+  }
+
+  // 3h. Greeting -> clean official Business Welcome with 3 tappable buttons!
+  if (isGreeting(rawText)) {
+    const reply = await sendAndStoreReply({
+      tenant,
+      toPhone: customer.phone,
+      header: tenant.name,
+      content: `Namaskaram! 🌾\nFresh milled rice delivered across ${tenant.city}.\n\nTap a button below to browse rates or order in 20 seconds.`,
+      footer: `Free delivery on ${tenant.freeDeliveryMinBags}+ bags`,
+      buttons: [
+        { id: 'cmd_catalog', title: 'Rice Rates' },
+        { id: 'cmd_sample_order', title: 'Quick Order' },
+        { id: 'cmd_my_orders', title: 'My Orders' },
+      ],
+      engine: 'local-engine',
+      sourceChannel: input.sourceChannel,
+    });
+    return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
+  }
+
+  // 4. Free-form natural question -> Gemini 3.5 Flash Lite WITH real chat history + smart buttons!
+  if (isGeminiConfigured()) {
+    const aiRes = await runGeminiCustomerAgent(
+      tenant,
+      products,
+      customer.phone,
+      customer.name,
+      priorHistory,
+      draft,
+      rawText,
+      input
+    );
+    if (aiRes) {
+      const reply = aiRes.order
+        ? (await repo.listMessages(tenant.id, customer.phone)).slice(-1)[0]
+        : await sendAndStoreReply({
+            tenant,
+            toPhone: customer.phone,
+            content: aiRes.replyText,
+            buttons: buttonsForDraftStage(aiRes.draft),
+            engine: 'gemini',
+            sourceChannel: input.sourceChannel,
+          });
+      return {
+        latencyMs: Date.now() - started,
+        engine: 'gemini',
+        replies: [reply],
+        ownerAlerts: aiRes.ownerAlerts,
+        driverAlerts: [],
+        order: aiRes.order,
+      };
+    }
+  }
+
+  // 5. Fallback polite guided response (NEVER leaks internal IDs!)
+  const reply = await sendAndStoreReply({
+    tenant,
+    toPhone: customer.phone,
+    content: draft.items?.length
+      ? `Here's your current cart:\n\n${formatCartBlock(tenant, products, draft)}\n\nTap a button below to continue:`
+      : `Tap *Rice Rates* to pick a variety, or type like *"2 bags Sona Masoori 25kg Uppal"*.`,
+    buttons: buttonsForDraftStage(draft),
+    engine: 'local-engine',
+    sourceChannel: input.sourceChannel,
   });
   return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
 }

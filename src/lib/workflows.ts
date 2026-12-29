@@ -159,14 +159,16 @@ export async function submitOrderAndAlertOwner(params: {
     },
   });
 
-  await sendWhatsAppCloudMessage({
-    to: params.tenant.ownerPhone,
-    body: ownerText,
-    buttons: [
-      { id: `approve_${order.id}`, title: 'Approve Order' },
-      { id: `reject_${order.id}`, title: 'Reject' },
-    ],
-  });
+  if (params.sourceChannel === 'whatsapp') {
+    await sendWhatsAppCloudMessage({
+      to: params.tenant.ownerPhone,
+      body: ownerText,
+      buttons: [
+        { id: `approve_${order.id}`, title: 'Approve Order' },
+        { id: `reject_${order.id}`, title: 'Reject' },
+      ],
+    });
+  }
 
   const customerText = [
     `✅ *Order #${order.orderNumber} sent for approval!*`,
@@ -184,18 +186,28 @@ export async function submitOrderAndAlertOwner(params: {
     role: 'agent',
     direction: 'outbound',
     content: customerText,
-    messageType: 'text',
+    messageType: 'interactive',
     meta: {
       engine: 'system',
       orderId: order.id,
       orderNumber: order.orderNumber,
+      buttons: [
+        { id: 'cmd_my_orders', title: 'My Orders' },
+        { id: 'cmd_catalog', title: 'Order More' },
+      ],
     },
   });
 
-  await sendWhatsAppCloudMessage({
-    to: params.customer.phone,
-    body: customerText,
-  });
+  if (params.sourceChannel === 'whatsapp') {
+    await sendWhatsAppCloudMessage({
+      to: params.customer.phone,
+      body: customerText,
+      buttons: [
+        { id: 'cmd_my_orders', title: 'My Orders' },
+        { id: 'cmd_catalog', title: 'Order More' },
+      ],
+    });
+  }
 
   await repo.addEvent(
     params.tenant.id,

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { eq, and, desc } from 'drizzle-orm';
 import { getPostgresDb } from './client';
+import { supabaseRepo } from './supabase-adapter';
 import * as schema from './schema';
 import {
   buildSeedState,
@@ -280,6 +281,8 @@ async function ensurePgSeeded() {
 
 export const repo = {
   async listTenants(): Promise<Tenant[]> {
+    const sb = await supabaseRepo.listTenants();
+    if (sb && sb.length > 0) return sb;
     const db = getPostgresDb();
     if (db) {
       await ensurePgSeeded();
@@ -290,6 +293,8 @@ export const repo = {
   },
 
   async getTenant(tenantId = appConfig.defaultTenantId): Promise<Tenant | null> {
+    const sb = await supabaseRepo.getTenant(tenantId);
+    if (sb !== undefined) return sb;
     const db = getPostgresDb();
     if (db) {
       await ensurePgSeeded();
@@ -325,6 +330,8 @@ export const repo = {
       >
     >
   ): Promise<Tenant | null> {
+    const sb = await supabaseRepo.updateTenant(tenantId, patch);
+    if (sb !== undefined) return sb;
     const db = getPostgresDb();
     if (db) {
       await ensurePgSeeded();
@@ -344,6 +351,8 @@ export const repo = {
   },
 
   async listProducts(tenantId: string): Promise<Product[]> {
+    const sb = await supabaseRepo.listProducts(tenantId);
+    if (sb) return sb;
     const db = getPostgresDb();
     if (db) {
       await ensurePgSeeded();
@@ -361,6 +370,8 @@ export const repo = {
     productId: string,
     patch: Partial<Pick<Product, 'retailPrice' | 'wholesalePrice' | 'stockQty' | 'isActive'>>
   ): Promise<Product | null> {
+    const sb = await supabaseRepo.updateProduct(tenantId, productId, patch);
+    if (sb !== undefined) return sb;
     const db = getPostgresDb();
     if (db) {
       await ensurePgSeeded();
@@ -389,6 +400,8 @@ export const repo = {
     tenantId: string,
     input: { phone: string; name?: string; area?: string; address?: string; lat?: number; lng?: number }
   ): Promise<Customer> {
+    const sb = await supabaseRepo.findOrCreateCustomer(tenantId, input);
+    if (sb) return sb;
     const db = getPostgresDb();
     if (db) {
       await ensurePgSeeded();
@@ -461,6 +474,8 @@ export const repo = {
   },
 
   async listCustomers(tenantId: string): Promise<Customer[]> {
+    const sb = await supabaseRepo.listCustomers(tenantId);
+    if (sb) return sb;
     const db = getPostgresDb();
     if (db) {
       await ensurePgSeeded();
@@ -475,6 +490,8 @@ export const repo = {
   },
 
   async listOrders(tenantId: string): Promise<Order[]> {
+    const sb = await supabaseRepo.listOrders(tenantId);
+    if (sb) return sb;
     const db = getPostgresDb();
     if (db) {
       await ensurePgSeeded();
@@ -617,6 +634,9 @@ export const repo = {
       updatedAt: nowIso,
     };
 
+    const sb = await supabaseRepo.createOrder(order);
+    if (sb) return sb;
+
     const db = getPostgresDb();
     if (db) {
       await ensurePgSeeded();
@@ -676,6 +696,16 @@ export const repo = {
     const deliveryFee = patch.deliveryFee ?? current.deliveryFee;
     const discount = patch.discount ?? current.discount;
     const totalAmount = patch.totalAmount ?? Math.max(0, current.subtotal + deliveryFee - discount);
+
+    const sbOk = await supabaseRepo.updateOrder(tenantId, current.id, {
+      status: patch.status,
+      paymentStatus: patch.paymentStatus,
+      deliveryFee,
+      discount,
+      totalAmount,
+      notes: patch.notes,
+    });
+    if (sbOk) return repo.getOrder(tenantId, current.id);
 
     const db = getPostgresDb();
     if (db) {
@@ -747,6 +777,8 @@ export const repo = {
       meta: input.meta ?? null,
       createdAt: new Date().toISOString(),
     };
+    const sbOk = await supabaseRepo.addMessage(msg);
+    if (sbOk) return msg;
     const db = getPostgresDb();
     if (db) {
       await db.insert(schema.messages).values({
@@ -771,6 +803,8 @@ export const repo = {
   },
 
   async listMessages(tenantId: string, phone: string): Promise<ChatMessage[]> {
+    const sb = await supabaseRepo.listMessages(tenantId, phone);
+    if (sb) return sb;
     const db = getPostgresDb();
     if (db) {
       await ensurePgSeeded();
@@ -798,6 +832,8 @@ export const repo = {
   },
 
   async getDraft(tenantId: string, phone: string): Promise<ConversationDraft> {
+    const sb = await supabaseRepo.getDraft(tenantId, phone);
+    if (sb !== null) return sb;
     const db = getPostgresDb();
     if (db) {
       const rows = await db
@@ -817,6 +853,8 @@ export const repo = {
   },
 
   async setDraft(tenantId: string, phone: string, draft: ConversationDraft): Promise<void> {
+    const sbOk = await supabaseRepo.setDraft(tenantId, phone, draft);
+    if (sbOk) return;
     const db = getPostgresDb();
     if (db) {
       await db
@@ -852,6 +890,8 @@ export const repo = {
       payload,
       createdAt: new Date().toISOString(),
     };
+    const sbOk = await supabaseRepo.addEvent(evt);
+    if (sbOk) return evt;
     const db = getPostgresDb();
     if (db) {
       await db.insert(schema.activityEvents).values({
@@ -886,6 +926,8 @@ export const repo = {
       durationMs,
       createdAt: new Date().toISOString(),
     };
+    const sbOk = await supabaseRepo.addJobLog(log);
+    if (sbOk) return log;
     const db = getPostgresDb();
     if (db) {
       await db.insert(schema.jobLogs).values({
@@ -926,8 +968,13 @@ export const repo = {
 
     let events: ActivityEvent[] = [];
     let jobs: JobLog[] = [];
-    const db = getPostgresDb();
-    if (db) {
+    const sbEvents = await supabaseRepo.listEvents(activeTenant.id, 25);
+    const sbJobs = await supabaseRepo.listJobLogs(activeTenant.id, 15);
+    if (sbEvents && sbJobs) {
+      events = sbEvents;
+      jobs = sbJobs;
+    } else if (getPostgresDb()) {
+      const db = getPostgresDb()!;
       const [evRows, jobRows] = await Promise.all([
         db
           .select()

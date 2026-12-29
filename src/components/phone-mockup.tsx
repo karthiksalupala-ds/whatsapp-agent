@@ -261,6 +261,33 @@ export function PhoneMockup({
                       ))}
                     </div>
                   )}
+
+                  {/* Interactive WhatsApp List Menu rows */}
+                  {msg.meta?.listMenu && msg.meta.listMenu.sections.length > 0 && (
+                    <div className="mt-1.5 w-full overflow-hidden rounded-lg border border-[#E5EAF0] bg-white shadow-xs">
+                      <div className="border-b border-[#E5EAF0] bg-[#F7F9FC] px-2.5 py-1.5 text-[11px] font-semibold text-[#0E8A4D]">
+                        ☰ {msg.meta.listMenu.buttonLabel}
+                      </div>
+                      <div className="divide-y divide-[#F1F5F9]">
+                        {msg.meta.listMenu.sections[0].rows.slice(0, 6).map((row) => (
+                          <button
+                            key={row.id}
+                            type="button"
+                            onClick={() => onButtonClick?.({ id: row.id, title: row.title }, msg)}
+                            disabled={!onButtonClick}
+                            className="flex w-full flex-col items-start px-2.5 py-1.5 text-left transition hover:bg-[#E7F8EE] disabled:opacity-70"
+                          >
+                            <span className="text-[11.5px] font-semibold text-[#0F172A]">
+                              {row.title}
+                            </span>
+                            {row.description && (
+                              <span className="text-[10px] text-[#64748B]">{row.description}</span>
+                            )}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
               );
             })}

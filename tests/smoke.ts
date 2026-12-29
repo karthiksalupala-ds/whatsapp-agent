@@ -21,7 +21,7 @@ async function main() {
     sourceChannel: 'simulator',
   });
   assert(r1.replies.length > 0, 'Should reply with quote summary');
-  assert(r1.replies[0].content.includes('WHOLESALE'), 'Should apply wholesale pricing for 6 bags');
+  assert(/wholesale/i.test(r1.replies[0].content), 'Should apply wholesale pricing for 6 bags');
 
   console.log('3) Simulating Hyderabad location pin...');
   const r2 = await processInboundMessage({

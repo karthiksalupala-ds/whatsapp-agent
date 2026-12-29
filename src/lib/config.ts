@@ -4,6 +4,8 @@ export const appConfig = {
   appUrl: (process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3000').replace(/\/$/, ''),
   dashboardPasscode: (process.env.DASHBOARD_PASSCODE || 'demo123').trim(),
   databaseUrl: (process.env.DATABASE_URL || '').trim(),
+  supabaseUrl: (process.env.NEXT_PUBLIC_SUPABASE_URL || '').trim(),
+  supabaseServiceRoleKey: (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim(),
   geminiApiKey: (
     process.env.GOOGLE_GENERATIVE_AI_API_KEY ||
     process.env.GEMINI_API_KEY ||
@@ -25,6 +27,10 @@ export function isSupabaseDbConfigured(): boolean {
   return appConfig.databaseUrl.startsWith('postgres');
 }
 
+export function isSupabaseRestConfigured(): boolean {
+  return appConfig.supabaseUrl.startsWith('http') && appConfig.supabaseServiceRoleKey.length > 0;
+}
+
 export function isGeminiConfigured(): boolean {
   return appConfig.geminiApiKey.length > 0;
 }
@@ -44,7 +50,11 @@ export function getSystemHealth(): SystemHealth {
       ? 'openrouter'
       : 'local-parser';
   return {
-    dbMode: isSupabaseDbConfigured() ? 'supabase-postgres' : 'local-demo-store',
+    dbMode: isSupabaseRestConfigured()
+      ? 'supabase-rest'
+      : isSupabaseDbConfigured()
+        ? 'supabase-postgres'
+        : 'local-demo-store',
     aiMode,
     aiModel: isGeminiConfigured() ? appConfig.geminiModel : appConfig.openrouterModel,
     whatsappMode: isWhatsAppCloudConfigured() ? 'meta-cloud-api' : 'simulator-only',

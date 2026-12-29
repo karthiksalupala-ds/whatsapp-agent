@@ -394,7 +394,10 @@ export function DashboardClient() {
             <div className="flex items-center justify-between">
               <span className="text-[#64748B]">Database</span>
               <span className="font-medium text-[#0F172A]">
-                {snapshot.health.dbMode === 'supabase-postgres' ? 'Supabase' : 'Local Demo'}
+                {snapshot.health.dbMode === 'supabase-postgres' ||
+                snapshot.health.dbMode === 'supabase-rest'
+                  ? 'Supabase Live'
+                  : 'Local Demo'}
               </span>
             </div>
             <div className="flex items-center justify-between">

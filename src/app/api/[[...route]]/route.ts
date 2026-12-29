@@ -292,17 +292,29 @@ app.post('/webhooks/whatsapp', async (c) => {
               console.log(`[KaryaFlow] Replied in ${r.latencyMs}ms via ${r.engine}`);
             } else if (msg.type === 'interactive') {
               const btn = msg.interactive?.button_reply;
-              if (btn) {
-                await processInboundMessage({
+              const listReply = msg.interactive?.list_reply;
+              const chosen = btn || listReply;
+              if (chosen) {
+                const r = await processInboundMessage({
                   tenantId: RICE_MILL_TENANT_ID,
                   fromPhone,
                   fromName: contactName,
-                  text: btn.title,
-                  buttonId: btn.id,
+                  text: chosen.title,
+                  buttonId: chosen.id,
                   messageType: 'interactive',
                   sourceChannel: 'whatsapp',
                 });
+                console.log(`[KaryaFlow] Interactive replied in ${r.latencyMs}ms via ${r.engine}`);
               }
+            } else if (msg.type === 'sticker' || msg.type === 'image') {
+              await processInboundMessage({
+                tenantId: RICE_MILL_TENANT_ID,
+                fromPhone,
+                fromName: contactName,
+                text: msg.image?.caption || (msg.type === 'sticker' ? '[sticker]' : '[image]'),
+                messageType: 'text',
+                sourceChannel: 'whatsapp',
+              });
             } else if (msg.type === 'location') {
               await processInboundMessage({
                 tenantId: RICE_MILL_TENANT_ID,

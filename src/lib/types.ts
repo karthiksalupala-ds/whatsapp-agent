@@ -114,8 +114,27 @@ export interface InteractiveButton {
   title: string;
 }
 
+export interface InteractiveListRow {
+  id: string;
+  title: string;
+  description?: string;
+}
+
+export interface InteractiveListSection {
+  title: string;
+  rows: InteractiveListRow[];
+}
+
+export interface InteractiveListMenu {
+  buttonLabel: string;
+  sections: InteractiveListSection[];
+}
+
 export interface MessageMeta {
   buttons?: InteractiveButton[];
+  listMenu?: InteractiveListMenu;
+  header?: string;
+  footer?: string;
   invoiceUrl?: string;
   invoiceFilename?: string;
   upiLink?: string;
@@ -146,14 +165,25 @@ export interface DraftCartItem {
   qty: number;
 }
 
+export type DraftStage =
+  | 'idle'
+  | 'awaiting_qty'
+  | 'awaiting_area'
+  | 'awaiting_payment'
+  | 'awaiting_confirm';
+
 export interface ConversationDraft {
   items?: DraftCartItem[];
+  pendingProductId?: string;
+  pendingQty?: number;
+  stage?: DraftStage;
   deliveryArea?: string;
   deliveryAddress?: string;
   deliveryLat?: number;
   deliveryLng?: number;
   awaitingConfirmation?: boolean;
   paymentMethod?: PaymentMethod;
+  lastUpdatedAt?: string;
 }
 
 export interface ActivityEvent {
@@ -176,7 +206,7 @@ export interface JobLog {
 }
 
 export interface SystemHealth {
-  dbMode: 'supabase-postgres' | 'local-demo-store';
+  dbMode: 'supabase-postgres' | 'supabase-rest' | 'local-demo-store';
   aiMode: 'gemini-ai-sdk' | 'openrouter' | 'local-parser';
   aiModel: string;
   whatsappMode: 'meta-cloud-api' | 'simulator-only';

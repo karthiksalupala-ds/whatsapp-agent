@@ -1,5 +1,5 @@
 import { appConfig, isWhatsAppCloudConfigured } from './config';
-import type { InteractiveButton } from './types';
+import type { InteractiveButton, InteractiveListMenu } from './types';
 
 const DEMO_FAKE_PHONES = new Set([
   '919848011223',
@@ -15,6 +15,9 @@ export async function sendWhatsAppCloudMessage(params: {
   to: string;
   body: string;
   buttons?: InteractiveButton[];
+  listMenu?: InteractiveListMenu;
+  header?: string;
+  footer?: string;
   documentUrl?: string;
   documentFilename?: string;
 }): Promise<{ ok: boolean; skipped?: boolean; error?: string }> {
@@ -39,7 +42,30 @@ export async function sendWhatsAppCloudMessage(params: {
       document: {
         link: params.documentUrl,
         filename: params.documentFilename || 'invoice.pdf',
-        caption: params.body,
+        caption: params.body.slice(0, 1024),
+      },
+    };
+  } else if (params.listMenu && params.listMenu.sections.length > 0) {
+    payload = {
+      messaging_product: 'whatsapp',
+      to: cleanTo,
+      type: 'interactive',
+      interactive: {
+        type: 'list',
+        ...(params.header ? { header: { type: 'text', text: params.header.slice(0, 60) } } : {}),
+        body: { text: params.body.slice(0, 1024) },
+        ...(params.footer ? { footer: { text: params.footer.slice(0, 60) } } : {}),
+        action: {
+          button: params.listMenu.buttonLabel.slice(0, 20),
+          sections: params.listMenu.sections.slice(0, 10).map((sec) => ({
+            title: sec.title.slice(0, 24),
+            rows: sec.rows.slice(0, 10).map((r) => ({
+              id: r.id.slice(0, 200),
+              title: r.title.slice(0, 24),
+              ...(r.description ? { description: r.description.slice(0, 72) } : {}),
+            })),
+          })),
+        },
       },
     };
   } else if (params.buttons && params.buttons.length > 0) {
@@ -49,11 +75,13 @@ export async function sendWhatsAppCloudMessage(params: {
       type: 'interactive',
       interactive: {
         type: 'button',
+        ...(params.header ? { header: { type: 'text', text: params.header.slice(0, 60) } } : {}),
         body: { text: params.body.slice(0, 1024) },
+        ...(params.footer ? { footer: { text: params.footer.slice(0, 60) } } : {}),
         action: {
           buttons: params.buttons.slice(0, 3).map((b) => ({
             type: 'reply',
-            reply: { id: b.id, title: b.title.slice(0, 20) },
+            reply: { id: b.id.slice(0, 256), title: b.title.slice(0, 20) },
           })),
         },
       },
