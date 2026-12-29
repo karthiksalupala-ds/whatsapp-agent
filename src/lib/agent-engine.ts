@@ -636,6 +636,56 @@ ${recentTranscript || '(start of conversation)'}`,
   }
 }
 
+async function transcribeVoiceNoteWithGemini(
+  audioBase64: string,
+  mimeType: string
+): Promise<string | null> {
+  if (!isGeminiConfigured() || !audioBase64) return null;
+  try {
+    const cleanMime = (mimeType || 'audio/ogg').split(';')[0].trim();
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${appConfig.geminiModel}:generateContent?key=${encodeURIComponent(appConfig.geminiApiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [
+            {
+              parts: [
+                {
+                  inline_data: {
+                    mime_type: cleanMime,
+                    data: audioBase64,
+                  },
+                },
+                {
+                  text: 'Transcribe this customer WhatsApp voice note accurately (may be Telugu, Tenglish, Hindi, or English about ordering rice bags in Hyderabad). Return ONLY the short transcription text, nothing else.',
+                },
+              ],
+            },
+          ],
+          generationConfig: {
+            thinkingConfig: { thinkingBudget: 0 },
+            temperature: 0,
+          },
+        }),
+      }
+    );
+    if (!res.ok) {
+      console.warn('[KaryaFlow] Voice transcription HTTP error:', res.status);
+      return null;
+    }
+    const data = (await res.json()) as {
+      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+    };
+    const transcript = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+    return transcript || null;
+  } catch (err) {
+    console.warn('[KaryaFlow] Voice transcription failed:', err instanceof Error ? err.message : err);
+    return null;
+  }
+}
+
 export async function processInboundMessage(
   input: InboundMessageInput
 ): Promise<InboundProcessResult> {
@@ -659,7 +709,19 @@ export async function processInboundMessage(
     repo.listMessages(tenant.id, input.fromPhone),
   ]);
 
-  const rawText = (input.voiceTranscript || input.text || '').trim();
+  let resolvedVoiceTranscript = input.voiceTranscript;
+  if (!resolvedVoiceTranscript && input.audioBase64 && input.messageType === 'voice') {
+    const transcribed = await transcribeVoiceNoteWithGemini(
+      input.audioBase64,
+      input.audioMimeType || 'audio/ogg'
+    );
+    if (transcribed) {
+      resolvedVoiceTranscript = transcribed;
+      console.log('[KaryaFlow] Voice transcribed cleanly');
+    }
+  }
+
+  const rawText = (resolvedVoiceTranscript || input.text || '').trim();
   const lower = normalizeTypoText(rawText);
 
   // Store inbound customer message immediately (persisted in Supabase!)
@@ -672,9 +734,9 @@ export async function processInboundMessage(
         ? `📍 ${input.location.label || `${input.location.lat.toFixed(4)}, ${input.location.lng.toFixed(4)}`}`
         : rawText || input.buttonId || '',
     messageType:
-      input.messageType || (input.voiceTranscript ? 'voice' : input.buttonId ? 'interactive' : 'text'),
+      input.messageType || (resolvedVoiceTranscript ? 'voice' : input.buttonId ? 'interactive' : 'text'),
     meta: {
-      ...(input.voiceTranscript
+      ...(resolvedVoiceTranscript
         ? { transcribedFromVoice: true, voiceDurationSec: input.voiceDurationSec || 5 }
         : {}),
       ...(input.location ? { location: input.location } : {}),
@@ -815,6 +877,25 @@ export async function processInboundMessage(
     const pid = input.buttonId.replace('pick_', '');
     const p = products.find((x) => x.id === pid);
     if (p) {
+      // Honor previously stated quantity (e.g. "2 bags kavali" -> tapped Sona Masoori)
+      if (draft.pendingQty && draft.pendingQty > 0) {
+        const qty = draft.pendingQty;
+        const nextItems = [...(draft.items || [])];
+        const idx = nextItems.findIndex((i) => i.productId === p.id);
+        if (idx >= 0) nextItems[idx] = { productId: p.id, qty };
+        else nextItems.push({ productId: p.id, qty });
+        draft = { ...draft, items: nextItems, pendingProductId: undefined, pendingQty: undefined };
+        const { reply } = await advanceCartReply({
+          tenant,
+          products,
+          phone: customer.phone,
+          draft,
+          prefix: `✅ Added ${qty}× *${p.name} (${p.unitLabel})*`,
+          engine: 'local-engine',
+          sourceChannel: input.sourceChannel,
+        });
+        return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
+      }
       draft = { ...draft, pendingProductId: p.id, stage: 'awaiting_qty' };
       await repo.setDraft(tenant.id, customer.phone, draft);
       const reply = await sendAndStoreReply({
@@ -916,7 +997,7 @@ export async function processInboundMessage(
         deliveryAddress: draft.deliveryAddress || customer.address,
         deliveryLat: draft.deliveryLat ?? customer.lat,
         deliveryLng: draft.deliveryLng ?? customer.lng,
-        notes: input.voiceTranscript ? 'Ordered via voice note' : null,
+        notes: resolvedVoiceTranscript ? 'Ordered via voice note' : null,
         sourceChannel: input.sourceChannel,
       });
       await repo.setDraft(tenant.id, customer.phone, {});
@@ -990,7 +1071,7 @@ export async function processInboundMessage(
       deliveryAddress: draft.deliveryAddress || customer.address,
       deliveryLat: draft.deliveryLat ?? customer.lat,
       deliveryLng: draft.deliveryLng ?? customer.lng,
-      notes: input.voiceTranscript ? 'Ordered via voice note' : null,
+      notes: resolvedVoiceTranscript ? 'Ordered via voice note' : null,
       sourceChannel: input.sourceChannel,
     });
     await repo.setDraft(tenant.id, customer.phone, {});
@@ -1023,7 +1104,7 @@ export async function processInboundMessage(
         products,
         phone: customer.phone,
         draft,
-        prefix: `${input.voiceTranscript ? `🎙️ _"${input.voiceTranscript}"_\n` : ''}✅ Added ${explicitQty}× *${matchedProduct.name} (${matchedProduct.unitLabel})*`,
+        prefix: `${resolvedVoiceTranscript ? `🎙️ _"${resolvedVoiceTranscript}"_\n` : ''}✅ Added ${explicitQty}× *${matchedProduct.name} (${matchedProduct.unitLabel})*`,
         engine: 'local-engine',
         sourceChannel: input.sourceChannel,
       });

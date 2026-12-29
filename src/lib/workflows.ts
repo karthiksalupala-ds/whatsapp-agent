@@ -298,6 +298,10 @@ export async function approveOrderWorkflow(params: {
     documentFilename: `${updated.orderNumber}-bill.pdf`,
   });
 
+  const ownerButtons = [
+    { id: `dispatch_${updated.id}`, title: 'Dispatch Order' },
+    { id: `paid_${updated.id}`, title: 'Mark Paid' },
+  ];
   const ownerMessage = await repo.addMessage(params.tenant.id, {
     phone: params.tenant.ownerPhone,
     role: 'agent',
@@ -308,12 +312,17 @@ export async function approveOrderWorkflow(params: {
       engine: 'system',
       orderId: updated.id,
       orderNumber: updated.orderNumber,
-      buttons: [
-        { id: `dispatch_${updated.id}`, title: 'Dispatch + Alert Driver' },
-        { id: `paid_${updated.id}`, title: 'Mark Paid' },
-      ],
+      buttons: ownerButtons,
     },
   });
+
+  if (existing.sourceChannel === 'whatsapp') {
+    await sendWhatsAppCloudMessage({
+      to: params.tenant.ownerPhone,
+      body: ownerMessage.content,
+      buttons: ownerButtons,
+    });
+  }
 
   await repo.addEvent(
     params.tenant.id,
@@ -476,14 +485,18 @@ export async function markPaidWorkflow(tenant: Tenant, orderId: string): Promise
   const updated = await repo.updateOrder(tenant.id, existing.id, { paymentStatus: 'paid' });
   if (!updated) throw new Error('Failed to update payment status');
 
+  const paidText = `💚 Payment received for order *#${updated.orderNumber}* (₹${updated.totalAmount.toLocaleString('en-IN')}). Thank you for choosing ${tenant.name}!`;
   await repo.addMessage(tenant.id, {
     phone: updated.customerPhone,
     role: 'agent',
     direction: 'outbound',
-    content: `💚 Payment received for order *#${updated.orderNumber}* (₹${updated.totalAmount.toLocaleString('en-IN')}). Thank you for choosing ${tenant.name}!`,
+    content: paidText,
     messageType: 'text',
     meta: { engine: 'system', orderId: updated.id, orderNumber: updated.orderNumber },
   });
+  if (existing.sourceChannel === 'whatsapp') {
+    await sendWhatsAppCloudMessage({ to: updated.customerPhone, body: paidText });
+  }
 
   await repo.addEvent(
     tenant.id,

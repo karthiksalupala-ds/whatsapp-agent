@@ -25,6 +25,17 @@ import { DEMO_CUSTOMER_PHONE, RICE_MILL_TENANT_ID } from '@/db/seed-data';
 
 export const runtime = 'nodejs';
 
+const seenWebhookMsgIds = new Set<string>();
+function isDuplicateMsgId(id: string): boolean {
+  if (seenWebhookMsgIds.has(id)) return true;
+  seenWebhookMsgIds.add(id);
+  if (seenWebhookMsgIds.size > 500) {
+    const first = seenWebhookMsgIds.values().next().value;
+    if (first) seenWebhookMsgIds.delete(first);
+  }
+  return false;
+}
+
 const app = new Hono().basePath('/api');
 
 function isAuthorized(c: Context): boolean {
@@ -275,6 +286,10 @@ app.post('/webhooks/whatsapp', async (c) => {
           const contactName = value?.contacts?.[0]?.profile?.name as string | undefined;
           for (const msg of messages) {
             const fromPhone = `+${String(msg.from || '').replace(/^\+/, '')}`;
+            if (typeof msg.id === 'string' && msg.id && isDuplicateMsgId(msg.id)) {
+              console.log(`[KaryaFlow] Duplicate webhook skipped: ${msg.id.slice(0, 12)}`);
+              continue;
+            }
             console.log(`[KaryaFlow] Webhook inbound (${msg.type}) from ${fromPhone.slice(0, 5)}***`);
             if (typeof msg.id === 'string' && msg.id) {
               // Fire native WhatsApp blue ticks + "typing..." indicator immediately

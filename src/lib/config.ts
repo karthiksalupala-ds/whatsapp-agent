@@ -1,7 +1,12 @@
 import type { SystemHealth } from './types';
 
 export const appConfig = {
-  appUrl: (process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3000').replace(/\/$/, ''),
+  appUrl: (
+    process.env.NEXT_PUBLIC_APP_URL ||
+    (process.env.VERCEL_PROJECT_PRODUCTION_URL
+      ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`
+      : 'http://localhost:3000')
+  ).replace(/\/$/, ''),
   dashboardPasscode: (process.env.DASHBOARD_PASSCODE || 'demo123').trim(),
   databaseUrl: (process.env.DATABASE_URL || '').trim(),
   supabaseUrl: (process.env.NEXT_PUBLIC_SUPABASE_URL || '').trim(),
