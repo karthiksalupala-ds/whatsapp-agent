@@ -10,7 +10,7 @@ export default async function TrackOrderPage({
   searchParams,
 }: {
   params: Promise<{ orderId: string }>;
-  searchParams: Promise<{ tenantId?: string; role?: string }>;
+  searchParams: Promise<{ tenantId?: string; token?: string; role?: string }>;
 }) {
   const { orderId } = await params;
   const sp = await searchParams;
@@ -18,7 +18,8 @@ export default async function TrackOrderPage({
     <TrackOrderClient
       orderId={orderId}
       tenantId={sp.tenantId || 'sri-laxmi-rice-mill'}
-      isDriver={sp.role === 'driver'}
+      token={sp.token || ''}
+      requestedDriverView={sp.role === 'driver'}
     />
   );
 }

@@ -142,13 +142,24 @@ export function DashboardClient() {
       .catch(() => setAuthState('locked'));
   }, [activeTenantId, fetchSnapshot]);
 
-  // Light polling for real-time updates (works identically locally & on Vercel)
+  // Light polling for real-time updates — pause automatically when tab is hidden
   useEffect(() => {
     if (authState !== 'ok') return;
     const timer = setInterval(() => {
-      fetchSnapshot(activeTenantId);
-    }, 6000);
-    return () => clearInterval(timer);
+      if (document.visibilityState === 'visible') {
+        fetchSnapshot(activeTenantId);
+      }
+    }, 8000);
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        fetchSnapshot(activeTenantId);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
   }, [authState, activeTenantId, fetchSnapshot]);
 
   const sendSim = async (payload: Record<string, unknown>, side: 'customer' | 'owner') => {

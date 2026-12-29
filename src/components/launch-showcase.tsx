@@ -72,7 +72,7 @@ const RICE_MILL_CUSTOMER: ChatMessage[] = [
     messageType: 'document',
     meta: {
       engine: 'gemini',
-      invoiceUrl: '/api/orders/ord_103/invoice?tenantId=sri-laxmi-rice-mill',
+      invoiceUrl: '/api/demo/sample-invoice',
       invoiceFilename: 'SLM-104-bill.pdf',
     },
     createdAt: '2026-12-28T05:12:30.000Z',

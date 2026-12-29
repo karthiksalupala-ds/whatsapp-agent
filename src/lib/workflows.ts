@@ -1,5 +1,6 @@
 import { repo } from '@/db/repository';
 import { appConfig } from './config';
+import { signOrderToken } from './auth';
 import { buildUpiLink } from './utils';
 import { sendWhatsAppCloudMessage } from './whatsapp-cloud';
 import { pushOrderToGoogleSheets } from './sheets-export';
@@ -262,8 +263,9 @@ export async function approveOrderWorkflow(params: {
     }
   }
 
-  const invoiceUrl = `/api/orders/${updated.id}/invoice?tenantId=${encodeURIComponent(params.tenant.id)}`;
-  const qrImageUrl = `/api/orders/${updated.id}/qr.png?tenantId=${encodeURIComponent(params.tenant.id)}`;
+  const viewToken = signOrderToken(updated.id, params.tenant.id, 'view');
+  const invoiceUrl = `/api/orders/${updated.id}/invoice?tenantId=${encodeURIComponent(params.tenant.id)}&token=${viewToken}`;
+  const qrImageUrl = `/api/orders/${updated.id}/qr.png?tenantId=${encodeURIComponent(params.tenant.id)}&token=${viewToken}`;
   const upiLink = buildUpiLink({
     upiId: params.tenant.upiId,
     payeeName: params.tenant.upiName,
@@ -395,6 +397,13 @@ export async function rejectOrderWorkflow(params: {
     meta: { engine: 'system', orderId: updated.id, orderNumber: updated.orderNumber },
   });
 
+  if (existing.sourceChannel === 'whatsapp') {
+    await sendWhatsAppCloudMessage({
+      to: updated.customerPhone,
+      body: customerMessage.content,
+    });
+  }
+
   const ownerMessage = await repo.addMessage(params.tenant.id, {
     phone: params.tenant.ownerPhone,
     role: 'agent',
@@ -403,6 +412,13 @@ export async function rejectOrderWorkflow(params: {
     messageType: 'text',
     meta: { engine: 'system', orderId: updated.id, orderNumber: updated.orderNumber },
   });
+
+  if (existing.sourceChannel === 'whatsapp') {
+    await sendWhatsAppCloudMessage({
+      to: params.tenant.ownerPhone,
+      body: ownerMessage.content,
+    });
+  }
 
   await repo.addEvent(
     params.tenant.id,
@@ -428,7 +444,10 @@ export async function dispatchOrderWorkflow(params: {
   const itemList = updated.items.map((i) => `${i.qty}× ${i.productName} (${i.unitLabel})`).join(', ');
   let driverMessage: ChatMessage | null = null;
 
-  const trackBase = `${appConfig.appUrl}/track/${updated.id}?tenantId=${encodeURIComponent(params.tenant.id)}`;
+  const viewToken = signOrderToken(updated.id, params.tenant.id, 'view');
+  const driverToken = signOrderToken(updated.id, params.tenant.id, 'driver');
+  const customerTrackUrl = `${appConfig.appUrl}/track/${updated.id}?tenantId=${encodeURIComponent(params.tenant.id)}&token=${viewToken}`;
+  const driverTrackUrl = `${appConfig.appUrl}/track/${updated.id}?tenantId=${encodeURIComponent(params.tenant.id)}&token=${driverToken}`;
 
   if (params.tenant.driverPhone) {
     const driverMaps =
@@ -441,7 +460,7 @@ export async function dispatchOrderWorkflow(params: {
       `Drop: ${updated.customerName} (${updated.customerPhone})`,
       `Area: ${updated.deliveryAddress || updated.deliveryArea || 'Hyderabad'}`,
       driverMaps ? `Google Maps: ${driverMaps}` : null,
-      `Live Driver Panel: ${trackBase}&role=driver`,
+      `Live Driver Panel: ${driverTrackUrl}`,
       updated.paymentStatus === 'unpaid'
         ? `Collect: ₹${updated.totalAmount.toLocaleString('en-IN')} (${updated.paymentMethod.toUpperCase()})`
         : 'Payment: ✅ ALREADY PAID',
@@ -482,7 +501,7 @@ export async function dispatchOrderWorkflow(params: {
     phone: updated.customerPhone,
     role: 'agent',
     direction: 'outbound',
-    content: `🚚 *Out for Delivery!*\nOrder *#${updated.orderNumber}* (${itemList}) is on the way${params.tenant.driverName ? ` with ${params.tenant.driverName}` : ''}.\n\n📍 Track live on map:\n${trackBase}`,
+    content: `🚚 *Out for Delivery!*\nOrder *#${updated.orderNumber}* (${itemList}) is on the way${params.tenant.driverName ? ` with ${params.tenant.driverName}` : ''}.\n\n📍 Track live on map:\n${customerTrackUrl}`,
     messageType: 'text',
     meta: { engine: 'system', orderId: updated.id, orderNumber: updated.orderNumber, driverNotified: Boolean(driverMessage) },
   });

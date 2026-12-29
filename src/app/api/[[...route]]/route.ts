@@ -9,7 +9,10 @@ import {
   PASSCODE_COOKIE_NAME,
   signPasscodeToken,
   verifyAuthCookie,
+  verifyMetaWebhookSignature,
+  verifyOrderToken,
   verifyPasscodeValue,
+  type OrderTokenScope,
 } from '@/lib/auth';
 import { processInboundMessage } from '@/lib/agent-engine';
 import {
@@ -53,6 +56,24 @@ function isAuthorized(c: Context): boolean {
   return verifyAuthCookie(token);
 }
 
+function getOrderAccessScope(
+  c: Context,
+  orderId: string,
+  tenantId: string,
+  allowedScopes: OrderTokenScope[]
+): 'admin' | OrderTokenScope | null {
+  if (isAuthorized(c)) return 'admin';
+  const token = c.req.query('token') || c.req.header('x-track-token');
+  return verifyOrderToken(orderId, tenantId, token, allowedScopes);
+}
+
+function isHttpsRequest(c: Context): boolean {
+  return (
+    c.req.header('x-forwarded-proto') === 'https' ||
+    c.req.url.startsWith('https://')
+  );
+}
+
 // Public health check
 app.get('/health', (c) => {
   return c.json({ ok: true, service: 'karyaflow', health: getSystemHealth() });
@@ -75,6 +96,7 @@ app.post('/auth/login', async (c) => {
   setCookie(c, PASSCODE_COOKIE_NAME, signPasscodeToken(appConfig.dashboardPasscode), {
     httpOnly: true,
     sameSite: 'Lax',
+    secure: isHttpsRequest(c),
     path: '/',
     maxAge: 60 * 60 * 24 * 7,
   });
@@ -178,18 +200,24 @@ app.post('/orders/:id/paid', async (c) => {
 
 app.post('/orders/:id/deliver', async (c) => {
   const tenantId = c.req.query('tenantId') || RICE_MILL_TENANT_ID;
+  const orderId = c.req.param('id');
+  const scope = getOrderAccessScope(c, orderId, tenantId, ['driver']);
+  if (!scope) return c.json({ error: 'Unauthorized: driver token or dashboard login required' }, 401);
   const tenant = await repo.getTenant(tenantId);
   if (!tenant) return c.json({ error: 'Tenant not found' }, 404);
-  const order = await markDeliveredWorkflow(tenant, c.req.param('id'));
+  const order = await markDeliveredWorkflow(tenant, orderId);
   return c.json({ ok: true, order });
 });
 
-// Live Uber-style Tracking snapshot (public read-only link for customer & driver)
+// Live Uber-style Tracking snapshot (requires dashboard login or signed view/driver token)
 app.get('/orders/:id/tracking', async (c) => {
   const tenantId = c.req.query('tenantId') || RICE_MILL_TENANT_ID;
+  const orderId = c.req.param('id');
+  const scope = getOrderAccessScope(c, orderId, tenantId, ['view', 'driver']);
+  if (!scope) return c.json({ error: 'Unauthorized: valid tracking token required' }, 401);
   const [tenant, order] = await Promise.all([
     repo.getTenant(tenantId),
-    repo.getOrder(tenantId, c.req.param('id')),
+    repo.getOrder(tenantId, orderId),
   ]);
   if (!tenant || !order) return c.json({ error: 'Order not found' }, 404);
   const rawGps = await repo.getDraft(tenantId, driverGpsSessionKey(order.id));
@@ -209,6 +237,10 @@ app.get('/orders/:id/tracking', async (c) => {
   const etaMinutes = distanceKm != null ? estimateTempoEtaMinutes(distanceKm) : null;
 
   return c.json({
+    permissions: {
+      canDrive: scope === 'admin' || scope === 'driver',
+      role: scope,
+    },
     order: {
       id: order.id,
       orderNumber: order.orderNumber,
@@ -241,9 +273,12 @@ app.get('/orders/:id/tracking', async (c) => {
   });
 });
 
-// Driver live GPS ping (from mobile browser navigator.geolocation)
+// Driver live GPS ping (requires dashboard login or signed driver token)
 app.post('/orders/:id/location', async (c) => {
   const tenantId = c.req.query('tenantId') || RICE_MILL_TENANT_ID;
+  const orderId = c.req.param('id');
+  const scope = getOrderAccessScope(c, orderId, tenantId, ['driver']);
+  if (!scope) return c.json({ error: 'Unauthorized: driver token or dashboard login required' }, 401);
   const body = await c.req.json().catch(() => ({}));
   const parsed = z
     .object({
@@ -254,7 +289,7 @@ app.post('/orders/:id/location', async (c) => {
     })
     .safeParse(body);
   if (!parsed.success) return c.json({ error: 'Invalid GPS coordinates' }, 400);
-  const order = await repo.getOrder(tenantId, c.req.param('id'));
+  const order = await repo.getOrder(tenantId, orderId);
   if (!order) return c.json({ error: 'Order not found' }, 404);
 
   const point: DriverGpsPoint = {
@@ -268,12 +303,33 @@ app.post('/orders/:id/location', async (c) => {
   return c.json({ ok: true, driverGps: point });
 });
 
-// Real scannable UPI QR PNG for instant in-chat WhatsApp payments
+// Public demo sample PDF used on the landing page showcase (read-only seed ord_103 only)
+app.get('/demo/sample-invoice', async (c) => {
+  const [tenant, order] = await Promise.all([
+    repo.getTenant(RICE_MILL_TENANT_ID),
+    repo.getOrder(RICE_MILL_TENANT_ID, 'ord_103'),
+  ]);
+  if (!tenant || !order) return c.json({ error: 'Sample invoice unavailable' }, 404);
+  const pdfBuffer = await generateInvoicePdfBuffer(order, tenant);
+  return new Response(new Uint8Array(pdfBuffer), {
+    status: 200,
+    headers: {
+      'Content-Type': 'application/pdf',
+      'Content-Disposition': `inline; filename="${order.orderNumber}-sample-bill.pdf"`,
+      'Cache-Control': 'public, max-age=300',
+    },
+  });
+});
+
+// Real scannable UPI QR PNG for instant in-chat WhatsApp payments (dashboard auth or signed token)
 app.get('/orders/:id/qr.png', async (c) => {
   const tenantId = c.req.query('tenantId') || RICE_MILL_TENANT_ID;
+  const orderId = c.req.param('id');
+  const scope = getOrderAccessScope(c, orderId, tenantId, ['view', 'driver']);
+  if (!scope) return c.json({ error: 'Unauthorized: valid order token required' }, 401);
   const [tenant, order] = await Promise.all([
     repo.getTenant(tenantId),
-    repo.getOrder(tenantId, c.req.param('id')),
+    repo.getOrder(tenantId, orderId),
   ]);
   if (!tenant || !order) return c.json({ error: 'Order not found' }, 404);
   const upiLink = buildUpiLink({
@@ -296,12 +352,15 @@ app.get('/orders/:id/qr.png', async (c) => {
   });
 });
 
-// Real PDF Bill + UPI QR download/preview
+// Real PDF Bill + UPI QR download/preview (dashboard auth or signed token)
 app.get('/orders/:id/invoice', async (c) => {
   const tenantId = c.req.query('tenantId') || RICE_MILL_TENANT_ID;
+  const orderId = c.req.param('id');
+  const scope = getOrderAccessScope(c, orderId, tenantId, ['view', 'driver']);
+  if (!scope) return c.json({ error: 'Unauthorized: valid order token required' }, 401);
   const [tenant, order] = await Promise.all([
     repo.getTenant(tenantId),
-    repo.getOrder(tenantId, c.req.param('id')),
+    repo.getOrder(tenantId, orderId),
   ]);
   if (!tenant || !order) return c.json({ error: 'Invoice not found' }, 404);
   const pdfBuffer = await generateInvoicePdfBuffer(order, tenant);
@@ -401,7 +460,18 @@ app.get('/webhooks/whatsapp', (c) => {
 
 // Official Meta WhatsApp Cloud API inbound webhook
 app.post('/webhooks/whatsapp', async (c) => {
-  const payload = await c.req.json().catch(() => null);
+  const rawBody = await c.req.text();
+  const sig = verifyMetaWebhookSignature(rawBody, c.req.header('x-hub-signature-256'));
+  if (!sig.ok) {
+    console.warn('[KaryaFlow] Rejected webhook with invalid X-Hub-Signature-256');
+    return c.json({ received: false, error: 'Invalid signature' }, 401);
+  }
+  let payload: Record<string, unknown> | null = null;
+  try {
+    payload = JSON.parse(rawBody) as Record<string, unknown>;
+  } catch {
+    return c.json({ received: false }, 400);
+  }
   if (!payload) return c.json({ received: false }, 400);
 
   // Acknowledge Meta immediately (<200ms) and process asynchronously with after()

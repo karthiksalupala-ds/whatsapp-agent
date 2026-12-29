@@ -18,6 +18,10 @@ import { DeliveryMap, type MapMarkerPin } from './delivery-map';
 import { cn, formatINR } from '@/lib/utils';
 
 interface TrackingData {
+  permissions?: {
+    canDrive: boolean;
+    role: 'admin' | 'driver' | 'view';
+  };
   order: {
     id: string;
     orderNumber: string;
@@ -48,11 +52,13 @@ interface TrackingData {
 export function TrackOrderClient({
   orderId,
   tenantId,
-  isDriver,
+  token,
+  requestedDriverView,
 }: {
   orderId: string;
   tenantId: string;
-  isDriver: boolean;
+  token: string;
+  requestedDriverView: boolean;
 }) {
   const [data, setData] = useState<TrackingData | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -61,13 +67,18 @@ export function TrackOrderClient({
   const [busy, setBusy] = useState(false);
   const watchRef = useRef<number | null>(null);
   const simRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const tokenQuery = token ? `&token=${encodeURIComponent(token)}` : '';
 
   const load = useCallback(async () => {
     try {
       const res = await fetch(
-        `/api/orders/${encodeURIComponent(orderId)}/tracking?tenantId=${encodeURIComponent(tenantId)}`,
+        `/api/orders/${encodeURIComponent(orderId)}/tracking?tenantId=${encodeURIComponent(tenantId)}${tokenQuery}`,
         { cache: 'no-store' }
       );
+      if (res.status === 401) {
+        setError('This tracking link is expired or missing a valid token.');
+        return;
+      }
       if (!res.ok) {
         setError('Order tracking link not found.');
         return;
@@ -76,7 +87,7 @@ export function TrackOrderClient({
     } catch {
       setError('Could not load live tracking.');
     }
-  }, [orderId, tenantId]);
+  }, [orderId, tenantId, tokenQuery]);
 
   useEffect(() => {
     load();
@@ -87,7 +98,7 @@ export function TrackOrderClient({
   const sendGpsPing = useCallback(
     async (lat: number, lng: number) => {
       await fetch(
-        `/api/orders/${encodeURIComponent(orderId)}/location?tenantId=${encodeURIComponent(tenantId)}`,
+        `/api/orders/${encodeURIComponent(orderId)}/location?tenantId=${encodeURIComponent(tenantId)}${tokenQuery}`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -100,7 +111,7 @@ export function TrackOrderClient({
       );
       load();
     },
-    [orderId, tenantId, data?.tenant.driverName, load]
+    [orderId, tenantId, tokenQuery, data?.tenant.driverName, load]
   );
 
   const toggleLiveGps = () => {
@@ -161,7 +172,7 @@ export function TrackOrderClient({
     setBusy(true);
     try {
       await fetch(
-        `/api/orders/${encodeURIComponent(orderId)}/deliver?tenantId=${encodeURIComponent(tenantId)}`,
+        `/api/orders/${encodeURIComponent(orderId)}/deliver?tenantId=${encodeURIComponent(tenantId)}${tokenQuery}`,
         { method: 'POST' }
       );
       await load();
@@ -235,6 +246,11 @@ export function TrackOrderClient({
     ? `https://www.google.com/maps/dir/?api=1&destination=${data.destination.lat},${data.destination.lng}`
     : null;
 
+  // Only grant driver controls when server confirms admin cookie or valid driver HMAC token.
+  const canDrive = Boolean(
+    data.permissions?.canDrive && (data.permissions.role === 'driver' || requestedDriverView)
+  );
+
   return (
     <div className="min-h-screen bg-[#F7F9FC] text-[#0F172A]">
       <header className="sticky top-0 z-20 flex h-14 items-center justify-between border-b border-[#E5EAF0] bg-white/90 px-4 backdrop-blur-md sm:px-6">
@@ -243,7 +259,7 @@ export function TrackOrderClient({
         </Link>
         <span className="inline-flex items-center gap-1.5 rounded-full bg-[#E7F8EE] px-2.5 py-1 text-[11px] font-semibold text-[#0E8A4D]">
           <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[#25D366]" />
-          {isDriver ? 'Driver Live Panel' : 'Live Order Tracking'}
+          {canDrive ? 'Driver Live Panel' : 'Live Order Tracking'}
         </span>
       </header>
 
@@ -317,7 +333,7 @@ export function TrackOrderClient({
         <DeliveryMap markers={markers} routePoints={routePoints} heightClass="h-[380px] sm:h-[440px]" />
 
         {/* Driver Action Controls */}
-        {isDriver && (
+        {canDrive && (
           <div className="rounded-2xl border border-[#E5EAF0] bg-white p-5 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>

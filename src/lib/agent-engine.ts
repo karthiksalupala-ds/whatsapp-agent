@@ -564,6 +564,88 @@ async function handleOwnerMessage(
   return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [help], ownerAlerts: [], driverAlerts };
 }
 
+function getCatalogPosterPath(tenantId: string, products: Product[]): string {
+  // Deterministic version from live catalog state so unchanged rates reuse CDN cache.
+  const sig = products
+    .filter((p) => p.isActive)
+    .map((p) => `${p.id}:${p.retailPrice}:${p.wholesalePrice}:${p.stockQty}`)
+    .join('|');
+  let hash = 2166136261;
+  for (let i = 0; i < sig.length; i += 1) {
+    hash ^= sig.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  const v = (hash >>> 0).toString(36);
+  return `/api/catalog-poster?tenantId=${encodeURIComponent(tenantId)}&v=${v}`;
+}
+
+async function runOpenRouterCustomerFallback(
+  tenant: Tenant,
+  products: Product[],
+  customerName: string,
+  history: ChatMessage[],
+  draft: ConversationDraft,
+  text: string
+): Promise<string | null> {
+  if (!isOpenRouterConfigured()) return null;
+  const catalogSummary = products
+    .filter((p) => p.isActive)
+    .map(
+      (p) =>
+        `${p.name} (${p.unitLabel}): Retail Rs.${p.retailPrice}, Wholesale (${p.wholesaleMinQty}+) Rs.${p.wholesalePrice}, Stock ${p.stockQty}`
+    )
+    .join('\n');
+
+  const recentMsgs = history
+    .slice(-6)
+    .map((m) => ({
+      role: m.direction === 'inbound' ? ('user' as const) : ('assistant' as const),
+      content: m.content.slice(0, 400),
+    }));
+
+  const systemPrompt = [
+    `You are the WhatsApp sales assistant for ${tenant.name} in ${tenant.city}.`,
+    `Reply warmly and concisely (under 4 short lines) in Telugu/Tenglish or English matching the customer.`,
+    `Never show internal IDs like prod_sm25. Free delivery on ${tenant.freeDeliveryMinBags}+ bags.`,
+    `Current cart draft: ${JSON.stringify({ items: draft.items || [], area: draft.deliveryArea || null, payment: draft.paymentMethod || null })}.`,
+    `Live rice catalog:\n${catalogSummary}`,
+  ].join('\n');
+
+  try {
+    const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${appConfig.openrouterApiKey}`,
+        'Content-Type': 'application/json',
+        'HTTP-Referer': appConfig.appUrl,
+        'X-Title': 'KaryaFlow WhatsApp Agent',
+      },
+      body: JSON.stringify({
+        model: appConfig.openrouterModel,
+        max_tokens: 220,
+        messages: [
+          { role: 'system', content: systemPrompt },
+          ...recentMsgs,
+          { role: 'user', content: `Customer ${customerName}: ${text}` },
+        ],
+      }),
+    });
+    if (!res.ok) {
+      console.warn('[KaryaFlow] OpenRouter HTTP error:', res.status);
+      return null;
+    }
+    const data = (await res.json()) as {
+      choices?: Array<{ message?: { content?: string } }>;
+    };
+    const reply = data.choices?.[0]?.message?.content?.trim();
+    if (!reply) return null;
+    return reply.replace(/\bprod_[a-z0-9_]+\b/gi, '').trim();
+  } catch (err) {
+    console.warn('[KaryaFlow] OpenRouter fallback error:', err instanceof Error ? err.message : err);
+    return null;
+  }
+}
+
 async function runGeminiCustomerAgent(
   tenant: Tenant,
   products: Product[],
@@ -913,7 +995,7 @@ export async function processInboundMessage(
   }
 
   if (input.buttonId === 'cmd_catalog') {
-    const posterPath = `/api/catalog-poster?tenantId=${encodeURIComponent(tenant.id)}&v=${Date.now()}`;
+    const posterPath = getCatalogPosterPath(tenant.id, products);
     const posterUrl = `${appConfig.appUrl}${posterPath}`;
     const posterMsg = await repo.addMessage(tenant.id, {
       phone: customer.phone,
@@ -1339,7 +1421,7 @@ export async function processInboundMessage(
 
   // 3g. Asking for rates / catalog / menu -> 6-photo Rate Card Poster + Interactive List Menu!
   if (/(rate|price|catalog|list|menu|variet|entha|cost|రేట్|ధర|బియ్యం)/i.test(lower)) {
-    const posterPath = `/api/catalog-poster?tenantId=${encodeURIComponent(tenant.id)}&v=${Date.now()}`;
+    const posterPath = getCatalogPosterPath(tenant.id, products);
     const posterUrl = `${appConfig.appUrl}${posterPath}`;
     const posterMsg = await repo.addMessage(tenant.id, {
       phone: customer.phone,
@@ -1425,6 +1507,35 @@ export async function processInboundMessage(
         ownerAlerts: aiRes.ownerAlerts,
         driverAlerts: [],
         order: aiRes.order,
+      };
+    }
+  }
+
+  // 4b. OpenRouter automatic fallback if Gemini is unconfigured or errored/rate-limited
+  if (isOpenRouterConfigured()) {
+    const orReply = await runOpenRouterCustomerFallback(
+      tenant,
+      products,
+      customer.name,
+      priorHistory,
+      draft,
+      rawText
+    );
+    if (orReply) {
+      const reply = await sendAndStoreReply({
+        tenant,
+        toPhone: customer.phone,
+        content: orReply,
+        buttons: buttonsForDraftStage(draft),
+        engine: 'openrouter',
+        sourceChannel: input.sourceChannel,
+      });
+      return {
+        latencyMs: Date.now() - started,
+        engine: 'openrouter',
+        replies: [reply],
+        ownerAlerts: [],
+        driverAlerts: [],
       };
     }
   }

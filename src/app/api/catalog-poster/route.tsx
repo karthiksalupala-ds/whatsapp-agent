@@ -354,6 +354,12 @@ export async function GET(request: Request) {
         </div>
       </div>
     ),
-    { width: 1080, height: 1350 }
+    {
+      width: 1080,
+      height: 1350,
+      headers: {
+        'Cache-Control': 'public, max-age=120, s-maxage=300, stale-while-revalidate=600',
+      },
+    }
   );
 }
