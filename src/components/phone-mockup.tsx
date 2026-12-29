@@ -169,6 +169,17 @@ export function PhoneMockup({
                         : 'rounded-tr-[2px] bg-white border border-[#E2E8F0]'
                     )}
                   >
+                    {/* Optional standalone image (Rate Card Poster / UPI QR) */}
+                    {msg.meta?.imageUrl && !msg.meta?.headerImageUrl && (
+                      <div className="-mx-1.5 -mt-0.5 mb-2 overflow-hidden rounded-lg border border-black/5 bg-white">
+                        <img
+                          src={msg.meta.imageUrl}
+                          alt={msg.meta.header || 'Catalog poster'}
+                          className="w-full object-contain max-h-64"
+                        />
+                      </div>
+                    )}
+
                     {/* Optional rich WhatsApp Image header */}
                     {msg.meta?.headerImageUrl && (
                       <div className="-mx-1.5 -mt-0.5 mb-2 overflow-hidden rounded-lg border border-black/5 bg-white">

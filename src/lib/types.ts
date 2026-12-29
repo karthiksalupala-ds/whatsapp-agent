@@ -135,6 +135,7 @@ export interface MessageMeta {
   listMenu?: InteractiveListMenu;
   header?: string;
   headerImageUrl?: string;
+  imageUrl?: string;
   qrImageUrl?: string;
   requestLocation?: boolean;
   footer?: string;

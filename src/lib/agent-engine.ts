@@ -913,17 +913,36 @@ export async function processInboundMessage(
   }
 
   if (input.buttonId === 'cmd_catalog') {
+    const posterPath = `/api/catalog-poster?tenantId=${encodeURIComponent(tenant.id)}&v=${Date.now()}`;
+    const posterUrl = `${appConfig.appUrl}${posterPath}`;
+    const posterMsg = await repo.addMessage(tenant.id, {
+      phone: customer.phone,
+      role: 'agent',
+      direction: 'outbound',
+      content: `🌾 *${tenant.name} — Today's Live Rice Rates*\nFree delivery on *${tenant.freeDeliveryMinBags}+ bags* in ${tenant.city}.`,
+      messageType: 'interactive',
+      meta: { engine: 'system', imageUrl: posterPath, header: `${tenant.name} Rate Card` },
+    });
+    if (input.sourceChannel === 'whatsapp') {
+      await sendWhatsAppCloudMessage({
+        to: customer.phone,
+        imageUrl: posterUrl,
+        body: posterMsg.content,
+      });
+    }
     const reply = await sendAndStoreReply({
       tenant,
       toPhone: customer.phone,
-      header: `${tenant.name}`,
-      content: `Tap *Choose Rice* below to browse today's fresh bag rates.\n\n🚚 Free delivery on *${tenant.freeDeliveryMinBags}+ bags* in ${tenant.city}.`,
-      footer: 'Retail & Wholesale tiers apply automatically',
+      header: 'Order from Menu',
+      content: isTelugu(draft)
+        ? 'కింది *Choose Rice* బటన్ నొక్కి మీకు కావాల్సిన బియ్యం ఎంచుకోండి:'
+        : 'Tap *Choose Rice* below to select your variety & quantity:',
+      footer: 'Live prices updated from mill',
       listMenu: buildCatalogListMenu(products),
       engine: 'local-engine',
       sourceChannel: input.sourceChannel,
     });
-    return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
+    return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [posterMsg, reply], ownerAlerts: [], driverAlerts: [] };
   }
 
   if (input.buttonId === 'cmd_my_orders') {
@@ -1318,19 +1337,38 @@ export async function processInboundMessage(
     return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
   }
 
-  // 3g. Asking for rates / catalog / menu -> REAL interactive WhatsApp List Menu!
+  // 3g. Asking for rates / catalog / menu -> 6-photo Rate Card Poster + Interactive List Menu!
   if (/(rate|price|catalog|list|menu|variet|entha|cost|రేట్|ధర|బియ్యం)/i.test(lower)) {
+    const posterPath = `/api/catalog-poster?tenantId=${encodeURIComponent(tenant.id)}&v=${Date.now()}`;
+    const posterUrl = `${appConfig.appUrl}${posterPath}`;
+    const posterMsg = await repo.addMessage(tenant.id, {
+      phone: customer.phone,
+      role: 'agent',
+      direction: 'outbound',
+      content: formatCatalogText(tenant, products),
+      messageType: 'interactive',
+      meta: { engine: 'system', imageUrl: posterPath, header: `${tenant.name} Rate Card` },
+    });
+    if (input.sourceChannel === 'whatsapp') {
+      await sendWhatsAppCloudMessage({
+        to: customer.phone,
+        imageUrl: posterUrl,
+        body: `🌾 *${tenant.name} — Live Rice Rates*\nFree delivery on *${tenant.freeDeliveryMinBags}+ bags*.`,
+      });
+    }
     const reply = await sendAndStoreReply({
       tenant,
       toPhone: customer.phone,
-      header: tenant.name,
-      content: formatCatalogText(tenant, products),
-      footer: 'Tap Choose Rice below to order',
+      header: 'Order from Menu',
+      content: isTelugu(draft)
+        ? 'కింది *Choose Rice* బటన్ నొక్కి ఎంచుకోండి:'
+        : 'Tap *Choose Rice* below to order directly:',
+      footer: 'Live prices updated from mill',
       listMenu: buildCatalogListMenu(products),
       engine: 'local-engine',
       sourceChannel: input.sourceChannel,
     });
-    return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
+    return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [posterMsg, reply], ownerAlerts: [], driverAlerts: [] };
   }
 
   // 3h. Greeting -> Branded Image Banner + Official Business Buttons!

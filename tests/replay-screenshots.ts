@@ -25,8 +25,9 @@ async function main() {
     text: 'Rice Rates',
     sourceChannel: 'simulator',
   });
-  assert(rRates.replies[0].meta?.listMenu?.sections[0].rows.length === 6, 'Rice Rates should return interactive List Menu with 6 items');
-  console.log('2) Rice Rates -> list menu rows:', rRates.replies[0].meta!.listMenu!.sections[0].rows.length);
+  assert(rRates.replies[0].meta?.imageUrl?.includes('catalog-poster'), 'Rice Rates should send visual 6-photo Rate Card Poster');
+  assert(rRates.replies[1].meta?.listMenu?.sections[0].rows.length === 6, 'Rice Rates should follow with interactive List Menu with 6 items');
+  console.log('2) Rice Rates -> poster + list menu rows:', rRates.replies[1].meta!.listMenu!.sections[0].rows.length);
 
   const r2 = await processInboundMessage({
     tenantId: RICE_MILL_TENANT_ID,
