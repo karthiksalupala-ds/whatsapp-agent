@@ -170,6 +170,7 @@ export async function submitOrderAndAlertOwner(params: {
       orderNumber: order.orderNumber,
       buttons: [
         { id: `approve_${order.id}`, title: 'Approve Order' },
+        { id: `editfee_${order.id}`, title: 'Edit Fee' },
         { id: `reject_${order.id}`, title: 'Reject' },
       ],
     },
@@ -181,6 +182,7 @@ export async function submitOrderAndAlertOwner(params: {
       body: ownerText,
       buttons: [
         { id: `approve_${order.id}`, title: 'Approve Order' },
+        { id: `editfee_${order.id}`, title: 'Edit Fee' },
         { id: `reject_${order.id}`, title: 'Reject' },
       ],
     });

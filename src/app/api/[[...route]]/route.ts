@@ -476,10 +476,16 @@ app.post('/webhooks/whatsapp', async (c) => {
   after(async () => {
     try {
       const entries = Array.isArray(payload.entry) ? payload.entry : [];
+      const allTenants = await repo.listTenants();
       for (const entry of entries) {
         const changes = Array.isArray(entry.changes) ? entry.changes : [];
         for (const change of changes) {
           const value = change.value;
+          const incomingPhoneId = String(value?.metadata?.phone_number_id || '').trim();
+          const matchedTenant = incomingPhoneId
+            ? allTenants.find((t) => t.whatsappPhoneId && t.whatsappPhoneId === incomingPhoneId)
+            : undefined;
+          const resolvedTenantId = matchedTenant?.id || RICE_MILL_TENANT_ID;
           const messages = Array.isArray(value?.messages) ? value.messages : [];
           const contactName = value?.contacts?.[0]?.profile?.name as string | undefined;
           for (const msg of messages) {
@@ -488,14 +494,14 @@ app.post('/webhooks/whatsapp', async (c) => {
               console.log(`[KaryaFlow] Duplicate webhook skipped: ${msg.id.slice(0, 12)}`);
               continue;
             }
-            console.log(`[KaryaFlow] Webhook inbound (${msg.type}) from ${fromPhone.slice(0, 5)}***`);
+            console.log(`[KaryaFlow] Webhook inbound (${msg.type}) tenant=${resolvedTenantId} from ${fromPhone.slice(0, 5)}***`);
             if (typeof msg.id === 'string' && msg.id) {
               // Fire native WhatsApp blue ticks + "typing..." indicator immediately
               void sendWhatsAppTypingIndicator(msg.id);
             }
             if (msg.type === 'text') {
               const r = await processInboundMessage({
-                tenantId: RICE_MILL_TENANT_ID,
+                tenantId: resolvedTenantId,
                 fromPhone,
                 fromName: contactName,
                 text: msg.text?.body || '',
@@ -509,7 +515,7 @@ app.post('/webhooks/whatsapp', async (c) => {
               const chosen = btn || listReply;
               if (chosen) {
                 const r = await processInboundMessage({
-                  tenantId: RICE_MILL_TENANT_ID,
+                  tenantId: resolvedTenantId,
                   fromPhone,
                   fromName: contactName,
                   text: chosen.title,
@@ -521,7 +527,7 @@ app.post('/webhooks/whatsapp', async (c) => {
               }
             } else if (msg.type === 'sticker' || msg.type === 'image') {
               await processInboundMessage({
-                tenantId: RICE_MILL_TENANT_ID,
+                tenantId: resolvedTenantId,
                 fromPhone,
                 fromName: contactName,
                 text: msg.image?.caption || (msg.type === 'sticker' ? '[sticker]' : '[image]'),
@@ -530,13 +536,13 @@ app.post('/webhooks/whatsapp', async (c) => {
               });
             } else if (msg.type === 'location') {
               await processInboundMessage({
-                tenantId: RICE_MILL_TENANT_ID,
+                tenantId: resolvedTenantId,
                 fromPhone,
                 fromName: contactName,
                 location: {
                   lat: Number(msg.location?.latitude),
                   lng: Number(msg.location?.longitude),
-                  label: msg.location?.name || msg.location?.address || 'Shared Pin',
+                  label: msg.location?.name || msg.location?.address || undefined,
                 },
                 messageType: 'location',
                 sourceChannel: 'whatsapp',
@@ -544,7 +550,7 @@ app.post('/webhooks/whatsapp', async (c) => {
             } else if (msg.type === 'audio' && msg.audio?.id) {
               const media = await downloadWhatsAppMedia(msg.audio.id);
               await processInboundMessage({
-                tenantId: RICE_MILL_TENANT_ID,
+                tenantId: resolvedTenantId,
                 fromPhone,
                 fromName: contactName,
                 audioBase64: media?.base64,

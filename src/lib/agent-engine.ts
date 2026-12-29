@@ -616,68 +616,241 @@ async function handleOwnerMessage(
       : null,
   });
 
+  const ownerMenuButtons: InteractiveButton[] = [
+    { id: 'owner_summary', title: 'Today Summary' },
+    { id: 'owner_pending', title: 'Pending Orders' },
+    { id: 'owner_low_stock', title: 'Low Stock' },
+  ];
+
   if (input.buttonId) {
-    if (input.buttonId.startsWith('approve_')) {
-      const orderId = input.buttonId.replace('approve_', '');
-      const res = await approveOrderWorkflow({ tenant, orderId });
-      return {
-        latencyMs: Date.now() - started,
-        engine: 'local-engine',
-        replies: [res.ownerMessage],
-        ownerAlerts: [],
-        driverAlerts: [],
-        order: res.order,
-      };
-    }
-    if (input.buttonId.startsWith('reject_')) {
-      const orderId = input.buttonId.replace('reject_', '');
-      const res = await rejectOrderWorkflow({ tenant, orderId });
-      return {
-        latencyMs: Date.now() - started,
-        engine: 'local-engine',
-        replies: [res.ownerMessage],
-        ownerAlerts: [],
-        driverAlerts: [],
-        order: res.order,
-      };
-    }
-    if (input.buttonId.startsWith('dispatch_')) {
-      const orderId = input.buttonId.replace('dispatch_', '');
-      const res = await dispatchOrderWorkflow({ tenant, orderId });
+    try {
+      if (input.buttonId === 'cancel_owner') {
+        const msg = await sendAndStoreReply({
+          tenant,
+          toPhone: tenant.ownerPhone,
+          content: 'Cancelled — no changes made.',
+          buttons: ownerMenuButtons,
+          engine: 'system',
+          sourceChannel: input.sourceChannel,
+        });
+        return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [msg], ownerAlerts: [], driverAlerts };
+      }
+      if (input.buttonId === 'owner_summary') {
+        const [productsNow, ordersNow] = await Promise.all([
+          repo.listProducts(tenant.id),
+          repo.listOrders(tenant.id),
+        ]);
+        const msg = await sendAndStoreReply({
+          tenant,
+          toPhone: tenant.ownerPhone,
+          content: buildOwnerSummaryText(tenant, ordersNow, productsNow),
+          buttons: ownerMenuButtons,
+          engine: 'local-engine',
+          sourceChannel: input.sourceChannel,
+        });
+        return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [msg], ownerAlerts: [], driverAlerts };
+      }
+      if (input.buttonId === 'owner_pending') {
+        const ordersNow = await repo.listOrders(tenant.id);
+        const pending = ordersNow.filter((o) => o.status === 'awaiting_approval').slice(0, 5);
+        const msg = await sendAndStoreReply({
+          tenant,
+          toPhone: tenant.ownerPhone,
+          content:
+            pending.length > 0
+              ? `⏳ *Pending Approval (${pending.length})*\n\n` +
+                pending
+                  .map(
+                    (o) =>
+                      `• *#${o.orderNumber}* — ${o.customerName} · ₹${o.totalAmount.toLocaleString('en-IN')} (${o.paymentMethod.toUpperCase()})`
+                  )
+                  .join('\n')
+              : '✅ No orders awaiting approval right now.',
+          buttons: pending.length === 1
+            ? [
+                { id: `approve_${pending[0].id}`, title: 'Approve Order' },
+                { id: `editfee_${pending[0].id}`, title: 'Edit Fee' },
+                { id: `reject_${pending[0].id}`, title: 'Reject' },
+              ]
+            : ownerMenuButtons,
+          engine: 'local-engine',
+          sourceChannel: input.sourceChannel,
+        });
+        return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [msg], ownerAlerts: [], driverAlerts };
+      }
+      if (input.buttonId === 'owner_low_stock') {
+        const productsNow = await repo.listProducts(tenant.id);
+        const low = productsNow.filter((p) => p.stockQty <= tenant.lowStockLimit);
+        const msg = await sendAndStoreReply({
+          tenant,
+          toPhone: tenant.ownerPhone,
+          content:
+            low.length > 0
+              ? `⚠️ *Low Stock Alert* (≤ ${tenant.lowStockLimit} bags)\n` +
+                low.map((p) => `• *${cleanProductDisplayName(p.name, p.unitLabel)}*: ${p.stockQty} left`).join('\n')
+              : '✅ All rice varieties are well stocked!',
+          buttons: ownerMenuButtons,
+          engine: 'local-engine',
+          sourceChannel: input.sourceChannel,
+        });
+        return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [msg], ownerAlerts: [], driverAlerts };
+      }
+      if (input.buttonId.startsWith('editfee_')) {
+        const orderId = input.buttonId.replace('editfee_', '');
+        const existing = await repo.getOrder(tenant.id, orderId);
+        if (!existing) throw new Error('Order not found');
+        const msg = await sendAndStoreReply({
+          tenant,
+          toPhone: tenant.ownerPhone,
+          content: `🚚 Choose delivery fee to approve *#${existing.orderNumber}* (current: ₹${existing.deliveryFee.toLocaleString('en-IN')}):`,
+          buttons: [
+            { id: `approvefee_0_${orderId}`, title: '₹0 (Free)' },
+            { id: `approvefee_50_${orderId}`, title: '₹50 Fee' },
+            { id: `approvefee_100_${orderId}`, title: '₹100 Fee' },
+          ],
+          engine: 'system',
+          sourceChannel: input.sourceChannel,
+        });
+        return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [msg], ownerAlerts: [], driverAlerts };
+      }
+      if (input.buttonId.startsWith('approvefee_')) {
+        const parts = input.buttonId.split('_');
+        const deliveryFee = Number(parts[1]) || 0;
+        const orderId = parts.slice(2).join('_');
+        const res = await approveOrderWorkflow({ tenant, orderId, deliveryFee });
+        return {
+          latencyMs: Date.now() - started,
+          engine: 'local-engine',
+          replies: [res.ownerMessage],
+          ownerAlerts: [],
+          driverAlerts: [],
+          order: res.order,
+        };
+      }
+      if (input.buttonId.startsWith('confirmprice_')) {
+        const parts = input.buttonId.split('_');
+        const newRetail = Number(parts.pop());
+        const productId = parts.slice(1).join('_');
+        if (productId && Number.isFinite(newRetail) && newRetail > 0) {
+          const updated = await repo.updateProduct(tenant.id, productId, {
+            retailPrice: newRetail,
+            wholesalePrice: Math.max(100, newRetail - Math.round(newRetail * 0.05)),
+          });
+          if (updated) {
+            await repo.addEvent(
+              tenant.id,
+              'price_updated',
+              `Rate updated: ${updated.name} (${updated.unitLabel}) → ₹${updated.retailPrice} / ₹${updated.wholesalePrice}`,
+              { productId: updated.id }
+            );
+            const msg = await sendAndStoreReply({
+              tenant,
+              toPhone: tenant.ownerPhone,
+              content: `✅ Confirmed! *${cleanProductDisplayName(updated.name, updated.unitLabel)}*\nRetail: *₹${updated.retailPrice.toLocaleString('en-IN')}* · Wholesale: *₹${updated.wholesalePrice.toLocaleString('en-IN')}*`,
+              buttons: ownerMenuButtons,
+              engine: 'local-engine',
+              sourceChannel: input.sourceChannel,
+            });
+            return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [msg], ownerAlerts: [], driverAlerts };
+          }
+        }
+      }
+      if (input.buttonId.startsWith('approve_')) {
+        const orderId = input.buttonId.replace('approve_', '');
+        const res = await approveOrderWorkflow({ tenant, orderId });
+        return {
+          latencyMs: Date.now() - started,
+          engine: 'local-engine',
+          replies: [res.ownerMessage],
+          ownerAlerts: [],
+          driverAlerts: [],
+          order: res.order,
+        };
+      }
+      if (input.buttonId.startsWith('reject_')) {
+        const orderId = input.buttonId.replace('reject_', '');
+        const res = await rejectOrderWorkflow({ tenant, orderId });
+        return {
+          latencyMs: Date.now() - started,
+          engine: 'local-engine',
+          replies: [res.ownerMessage],
+          ownerAlerts: [],
+          driverAlerts: [],
+          order: res.order,
+        };
+      }
+      if (input.buttonId.startsWith('dispatch_')) {
+        const orderId = input.buttonId.replace('dispatch_', '');
+        const res = await dispatchOrderWorkflow({ tenant, orderId });
+        const msg = await sendAndStoreReply({
+          tenant,
+          toPhone: tenant.ownerPhone,
+          content: `🚚 *#${res.order.orderNumber}* marked Out for Delivery!${res.driverMessage ? ` Alert sent to ${cleanDriverLabel(tenant.driverName)}.` : ''}`,
+          buttons: res.order.paymentStatus === 'unpaid'
+            ? [{ id: `paid_${res.order.id}`, title: 'Mark Paid' }, { id: `delivered_${res.order.id}`, title: 'Mark Delivered' }]
+            : [{ id: `delivered_${res.order.id}`, title: 'Mark Delivered' }],
+          engine: 'system',
+          sourceChannel: input.sourceChannel,
+        });
+        return {
+          latencyMs: Date.now() - started,
+          engine: 'local-engine',
+          replies: [msg],
+          ownerAlerts: [],
+          driverAlerts: res.driverMessage ? [res.driverMessage] : [],
+          order: res.order,
+        };
+      }
+      if (input.buttonId.startsWith('delivered_')) {
+        const orderId = input.buttonId.replace('delivered_', '');
+        const ord = await markDeliveredWorkflow(tenant, orderId);
+        const msg = await sendAndStoreReply({
+          tenant,
+          toPhone: tenant.ownerPhone,
+          content: `✅ *#${ord.orderNumber}* marked Delivered! Customer notified.`,
+          buttons: ord.paymentStatus === 'unpaid' ? [{ id: `paid_${ord.id}`, title: 'Mark Paid' }, ...ownerMenuButtons.slice(0, 2)] : ownerMenuButtons,
+          engine: 'system',
+          sourceChannel: input.sourceChannel,
+        });
+        return {
+          latencyMs: Date.now() - started,
+          engine: 'local-engine',
+          replies: [msg],
+          ownerAlerts: [],
+          driverAlerts: [],
+          order: ord,
+        };
+      }
+      if (input.buttonId.startsWith('paid_')) {
+        const orderId = input.buttonId.replace('paid_', '');
+        const ord = await markPaidWorkflow(tenant, orderId);
+        const msg = await sendAndStoreReply({
+          tenant,
+          toPhone: tenant.ownerPhone,
+          content: `✅ *#${ord.orderNumber}* marked *PAID* (₹${ord.totalAmount.toLocaleString('en-IN')}). Customer notified.`,
+          buttons: ownerMenuButtons,
+          engine: 'system',
+          sourceChannel: input.sourceChannel,
+        });
+        return {
+          latencyMs: Date.now() - started,
+          engine: 'local-engine',
+          replies: [msg],
+          ownerAlerts: [],
+          driverAlerts: [],
+          order: ord,
+        };
+      }
+    } catch (err) {
       const msg = await sendAndStoreReply({
         tenant,
         toPhone: tenant.ownerPhone,
-        content: `🚚 *#${res.order.orderNumber}* marked Out for Delivery!${res.driverMessage ? ` Alert sent to ${tenant.driverName || 'driver'}.` : ''}`,
+        content: `Could not complete that action (${err instanceof Error ? err.message : 'order unavailable'}).`,
+        buttons: ownerMenuButtons,
         engine: 'system',
         sourceChannel: input.sourceChannel,
       });
-      return {
-        latencyMs: Date.now() - started,
-        engine: 'local-engine',
-        replies: [msg],
-        ownerAlerts: [],
-        driverAlerts: res.driverMessage ? [res.driverMessage] : [],
-        order: res.order,
-      };
-    }
-    if (input.buttonId.startsWith('paid_')) {
-      const orderId = input.buttonId.replace('paid_', '');
-      const ord = await markPaidWorkflow(tenant, orderId);
-      const msg = await sendAndStoreReply({
-        tenant,
-        toPhone: tenant.ownerPhone,
-        content: `✅ *#${ord.orderNumber}* marked *PAID* (₹${ord.totalAmount.toLocaleString('en-IN')}). Customer notified.`,
-        engine: 'system',
-        sourceChannel: input.sourceChannel,
-      });
-      return {
-        latencyMs: Date.now() - started,
-        engine: 'local-engine',
-        replies: [msg],
-        ownerAlerts: [],
-        driverAlerts: [],
-        order: ord,
-      };
+      return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [msg], ownerAlerts: [], driverAlerts: [] };
     }
   }
 
@@ -723,11 +896,53 @@ async function handleOwnerMessage(
     return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [msg], ownerAlerts: [], driverAlerts };
   }
 
-  const priceMatch = text.replace(/\b(10|25|50)\s*kg\b/gi, '').match(/\b(\d{3,5})\b/);
+  // Owner quick text approve with optional fee or discount: "approve SLM-104 fee 50"
+  const ownerApproveMatch = text.match(/approve\s+#?([a-z]+-\d+)(?:\s+(fee|delivery|discount|disc)\s+(\d{1,5}))?/i);
+  if (ownerApproveMatch) {
+    const orderNum = ownerApproveMatch[1].toUpperCase();
+    const target = orders.find((o) => o.orderNumber.toUpperCase() === orderNum);
+    if (target) {
+      const adjType = ownerApproveMatch[2]?.toLowerCase();
+      const adjVal = ownerApproveMatch[3] ? Number(ownerApproveMatch[3]) : undefined;
+      const res = await approveOrderWorkflow({
+        tenant,
+        orderId: target.id,
+        deliveryFee: adjType === 'fee' || adjType === 'delivery' ? adjVal : undefined,
+        discount: adjType === 'discount' || adjType === 'disc' ? adjVal : undefined,
+      });
+      return {
+        latencyMs: Date.now() - started,
+        engine: 'local-engine',
+        replies: [res.ownerMessage],
+        ownerAlerts: [],
+        driverAlerts: [],
+        order: res.order,
+      };
+    }
+  }
+
+  const priceMatch = text.replace(/\b(10|25|50)\s*kgs?\b/gi, '').match(/\b(\d{3,5})\b/);
   const matchedProduct = matchProductInText(text, products);
   if (matchedProduct && priceMatch) {
     const newRetail = Number(priceMatch[1]);
     const isWholesaleOnly = lower.includes('wholesale');
+    const currentPrice = isWholesaleOnly ? matchedProduct.wholesalePrice : matchedProduct.retailPrice;
+    const pctChange = Math.abs(newRetail - currentPrice) / Math.max(1, currentPrice);
+    // Sanity guard: ask confirmation on big price swings (>15%) so typos never break live rates!
+    if (!isWholesaleOnly && pctChange > 0.15) {
+      const msg = await sendAndStoreReply({
+        tenant,
+        toPhone: tenant.ownerPhone,
+        content: `⚠️ Confirm big price change for *${cleanProductDisplayName(matchedProduct.name, matchedProduct.unitLabel)}*?\nCurrent: ₹${currentPrice.toLocaleString('en-IN')} → New: *₹${newRetail.toLocaleString('en-IN')}*`,
+        buttons: [
+          { id: `confirmprice_${matchedProduct.id}_${newRetail}`, title: `Set ₹${newRetail}`.slice(0, 20) },
+          { id: 'cancel_owner', title: 'Cancel' },
+        ],
+        engine: 'local-engine',
+        sourceChannel: input.sourceChannel,
+      });
+      return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [msg], ownerAlerts: [], driverAlerts };
+    }
     const patch = isWholesaleOnly
       ? { wholesalePrice: newRetail }
       : {
@@ -744,7 +959,8 @@ async function handleOwnerMessage(
     const msg = await sendAndStoreReply({
       tenant,
       toPhone: tenant.ownerPhone,
-      content: `✅ Daily rate updated!\n*${matchedProduct.name}* (${matchedProduct.unitLabel})\nRetail: *₹${updated?.retailPrice}*  |  Wholesale: *₹${updated?.wholesalePrice}*`,
+      content: `✅ Daily rate updated!\n*${cleanProductDisplayName(matchedProduct.name, matchedProduct.unitLabel)}*\nRetail: *₹${updated?.retailPrice.toLocaleString('en-IN')}*  |  Wholesale: *₹${updated?.wholesalePrice.toLocaleString('en-IN')}*`,
+      buttons: ownerMenuButtons,
       engine: 'local-engine',
       sourceChannel: input.sourceChannel,
     });
@@ -766,12 +982,13 @@ async function handleOwnerMessage(
     tenant,
     toPhone: tenant.ownerPhone,
     content: [
-      `Hi ${tenant.ownerName}! Try any owner command:`,
-      '• Sona Masoori 25kg 1490 chey',
-      '• Basmati stock 50',
-      '• today orders',
-      '• low stock',
+      `Hi ${tenant.ownerName}! Owner Desk commands:`,
+      '• `Sona Masoori 25kg 1490 chey`',
+      '• `Basmati stock 50`',
+      '• `approve SLM-104 fee 50`',
+      '• Tap a quick button below:',
     ].join('\n'),
+    buttons: ownerMenuButtons,
     engine: 'local-engine',
     sourceChannel: input.sourceChannel,
   });
@@ -895,7 +1112,8 @@ async function runGeminiCustomerAgent(
       model: google(appConfig.geminiModel),
       stopWhen: isStepCount(3),
       providerOptions: {
-        google: { thinkingConfig: { thinkingBudget: 0 } },
+        // gemini-3.5-flash-lite rejects thinkingBudget: 0; thinkingLevel: 'minimal' works!
+        google: { thinkingConfig: { thinkingLevel: 'minimal' } },
       },
       instructions: `You are the friendly WhatsApp sales assistant for ${tenant.name} (${tenant.city}).
 STRICT RULES:
@@ -925,12 +1143,14 @@ ${recentTranscript || '(start of conversation)'}`,
       tools: {
         get_my_orders: tool({
           description: 'Fetch this customer’s real recent orders, status, payment status, and driver contact',
-          inputSchema: z.object({}),
-          execute: async () => {
+          inputSchema: z.object({
+            limit: z.number().int().min(1).max(5).optional().describe('Max recent orders to return'),
+          }),
+          execute: async ({ limit }) => {
             const allOrders = await repo.listOrders(tenant.id);
             const mine = allOrders
               .filter((o) => samePhoneDigits(o.customerPhone, customerPhone))
-              .slice(0, 3);
+              .slice(0, limit || 3);
             return mine.map((o) => ({
               orderNumber: o.orderNumber,
               status: o.status,
@@ -1054,7 +1274,6 @@ async function transcribeVoiceNoteWithGemini(
             },
           ],
           generationConfig: {
-            thinkingConfig: { thinkingBudget: 0 },
             temperature: 0,
           },
         }),
@@ -1571,10 +1790,10 @@ export async function processInboundMessage(
     return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [ownerAlert], driverAlerts: [] };
   }
 
-  // Order status check — NEVER show "My Orders" button inside "My Orders"!
+  // Order status check (typo-tolerant: catches "whre is my order", "where my delivery", etc.!)
   if (
     input.buttonId === 'cmd_my_orders' ||
-    /(my orders|order status|where is my|order ekkada|delivery eppudu|track order|track my|ఎక్కడ|ఆర్డర్ స్టేటస్|నా ఆర్డర్లు)/i.test(
+    /(my\s+ord(?:er|r)s?|ord(?:er|r)\s+statu?s?|wh[ea]?r[e]?\s+is\s+my\s+(?:ord(?:er|r)|deliv(?:er|r)y|bags?)|wh[ea]?r[e]?\s+my\s+(?:ord(?:er|r)|deliv(?:er|r)y)|ord(?:er|r)\s+ekkada|deliv(?:er|r)y\s+epp?udu|track\s+(?:my|ord(?:er|r))|ఎక్కడ|ఆర్డర్ స్టేటస్|నా ఆర్డర్లు)/i.test(
       lower
     )
   ) {
