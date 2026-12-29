@@ -28,6 +28,8 @@ import {
 import { BrandMark } from './brand-mark';
 import { PasscodeGate } from './passcode-gate';
 import { PhoneMockup } from './phone-mockup';
+import { DeliveryMap, type MapMarkerPin } from './delivery-map';
+import { DEFAULT_MILL_COORDS } from '@/lib/tracking';
 import {
   cn,
   formatDateShort,
@@ -42,7 +44,7 @@ import type {
   Product,
 } from '@/lib/types';
 
-type Tab = 'simulator' | 'orders' | 'catalog' | 'customers' | 'config';
+type Tab = 'simulator' | 'map' | 'orders' | 'catalog' | 'customers' | 'config';
 
 const VOICE_PRESETS = [
   {
@@ -74,6 +76,7 @@ export function DashboardClient() {
   const [activeTenantId, setActiveTenantId] = useState('sri-laxmi-rice-mill');
   const [tab, setTab] = useState<Tab>('simulator');
   const [mobilePhoneTab, setMobilePhoneTab] = useState<'customer' | 'owner'>('customer');
+  const [selectedMapOrderId, setSelectedMapOrderId] = useState<string | null>(null);
   const [orderFilter, setOrderFilter] = useState<string>('all');
   const [customerTyping, setCustomerTyping] = useState(false);
   const [ownerTyping, setOwnerTyping] = useState(false);
@@ -314,6 +317,7 @@ export function DashboardClient() {
 
   const navItems: Array<{ key: Tab; label: string; icon: React.ElementType; badge?: number }> = [
     { key: 'simulator', label: 'Simulator & Live', icon: LayoutDashboard },
+    { key: 'map', label: 'Delivery Map', icon: MapPin },
     {
       key: 'orders',
       label: 'Orders',
@@ -859,6 +863,153 @@ export function DashboardClient() {
             </div>
           )}
 
+          {/* TAB 1B: LIVE HYDERABAD DELIVERY MAP (UBER-STYLE!) */}
+          {tab === 'map' && (() => {
+            const geoOrders = snapshot.orders.filter(
+              (o) => o.deliveryLat != null && o.deliveryLng != null && o.status !== 'rejected'
+            );
+            const selectedOrder = geoOrders.find((o) => o.id === selectedMapOrderId) || geoOrders[0] || null;
+            const markers: MapMarkerPin[] = [
+              {
+                id: 'mill',
+                lat: DEFAULT_MILL_COORDS.lat,
+                lng: DEFAULT_MILL_COORDS.lng,
+                label: snapshot.tenant.name,
+                sublabel: 'Dispatch Hub',
+                kind: 'mill',
+              },
+              ...geoOrders.map((o) => ({
+                id: o.id,
+                lat: o.deliveryLat!,
+                lng: o.deliveryLng!,
+                label: `#${o.orderNumber} · ${o.customerName}`,
+                sublabel: `${o.deliveryArea || ''} · ${formatINR(o.totalAmount)}`,
+                kind:
+                  o.status === 'awaiting_approval'
+                    ? ('awaiting' as const)
+                    : o.status === 'approved'
+                      ? ('approved' as const)
+                      : o.status === 'out_for_delivery'
+                        ? ('out_for_delivery' as const)
+                        : ('delivered' as const),
+                onClick: () => setSelectedMapOrderId(o.id),
+              })),
+            ];
+            const routePoints =
+              selectedOrder && selectedOrder.deliveryLat != null && selectedOrder.deliveryLng != null
+                ? [
+                    DEFAULT_MILL_COORDS,
+                    { lat: selectedOrder.deliveryLat, lng: selectedOrder.deliveryLng },
+                  ]
+                : [];
+
+            return (
+              <div className="mt-6 grid grid-cols-1 gap-5 lg:grid-cols-[1.45fr_0.55fr]">
+                <div className="rounded-2xl border border-[#E5EAF0] bg-white p-4 sm:p-5 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h2 className="text-[16px] font-semibold text-[#0F172A]">
+                        Live Hyderabad Delivery Map
+                      </h2>
+                      <p className="text-[12.5px] text-[#64748B]">
+                        Real OpenStreetMap GPS pins from WhatsApp · zero Google Maps billing needed.
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#64748B]">
+                      <span>🌾 Mill</span>
+                      <span>⏳ Pending</span>
+                      <span>📦 Approved</span>
+                      <span>📍 Dispatching</span>
+                    </div>
+                  </div>
+                  <DeliveryMap
+                    markers={markers}
+                    routePoints={routePoints}
+                    selectedId={selectedOrder?.id || null}
+                    heightClass="h-[480px]"
+                  />
+                </div>
+
+                <div className="rounded-2xl border border-[#E5EAF0] bg-white p-4 space-y-3">
+                  <h3 className="text-[14px] font-semibold text-[#0F172A]">
+                    Active Drop Pins ({geoOrders.length})
+                  </h3>
+                  <div className="space-y-2.5 max-h-[465px] overflow-y-auto wa-scroll pr-1">
+                    {geoOrders.length === 0 && (
+                      <div className="rounded-xl border border-[#E5EAF0] bg-[#F7F9FC] p-4 text-[12.5px] text-[#64748B]">
+                        No orders with GPS pins yet. Drop a pin in WhatsApp to see it live here!
+                      </div>
+                    )}
+                    {geoOrders.map((o) => {
+                      const active = selectedOrder?.id === o.id;
+                      return (
+                        <div
+                          key={o.id}
+                          onClick={() => setSelectedMapOrderId(o.id)}
+                          className={cn(
+                            'cursor-pointer rounded-xl border p-3.5 transition',
+                            active
+                              ? 'border-[#0E8A4D] bg-[#E7F8EE]/50'
+                              : 'border-[#E5EAF0] bg-[#F7F9FC] hover:bg-white'
+                          )}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[13px] font-semibold text-[#0F172A]">
+                              #{o.orderNumber}
+                            </span>
+                            <span
+                              className={cn(
+                                'rounded-full border px-2 py-[1px] text-[10px] font-semibold capitalize',
+                                STATUS_STYLE[o.status]
+                              )}
+                            >
+                              {o.status.replace(/_/g, ' ')}
+                            </span>
+                          </div>
+                          <div className="mt-1 text-[12.5px] font-medium text-[#0F172A]">
+                            {o.customerName}
+                          </div>
+                          <div className="text-[11.5px] text-[#64748B]">
+                            {o.deliveryArea} · {formatINR(o.totalAmount)} ({o.paymentMethod.toUpperCase()})
+                          </div>
+                          <div className="mt-2.5 flex flex-wrap gap-1.5">
+                            <a
+                              href={`/track/${o.id}?tenantId=${encodeURIComponent(snapshot.tenant.id)}&role=driver`}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              onClick={(e) => e.stopPropagation()}
+                              className="inline-flex items-center gap-1 rounded-md bg-[#0E8A4D] px-2.5 py-1 text-[11px] font-medium text-white hover:bg-[#0B733F]"
+                            >
+                              <Truck className="h-3 w-3" /> Driver Map
+                            </a>
+                            <a
+                              href={`/track/${o.id}?tenantId=${encodeURIComponent(snapshot.tenant.id)}`}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              onClick={(e) => e.stopPropagation()}
+                              className="inline-flex items-center gap-1 rounded-md border border-[#E5EAF0] bg-white px-2.5 py-1 text-[11px] font-medium text-[#475569] hover:text-[#0F172A]"
+                            >
+                              Customer View
+                            </a>
+                            <a
+                              href={`https://www.google.com/maps/dir/?api=1&destination=${o.deliveryLat},${o.deliveryLng}`}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              onClick={(e) => e.stopPropagation()}
+                              className="inline-flex items-center gap-1 rounded-md border border-[#E5EAF0] bg-white px-2 py-1 text-[11px] font-medium text-[#475569] hover:text-[#0F172A]"
+                            >
+                              Maps <ExternalLink className="h-2.5 w-2.5" />
+                            </a>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
+
           {/* TAB 2: ORDERS */}
           {tab === 'orders' && (
             <div className="mt-6 rounded-2xl border border-[#E5EAF0] bg-white p-5 sm:p-6">
@@ -980,6 +1131,14 @@ export function DashboardClient() {
                                 Mark Paid
                               </button>
                             )}
+                            <a
+                              href={`/track/${o.id}?tenantId=${encodeURIComponent(snapshot.tenant.id)}&role=driver`}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 rounded-md border border-[#0E8A4D]/30 bg-[#E7F8EE] px-2.5 py-1 text-[11.5px] font-medium text-[#0E8A4D] hover:bg-[#D1F2E0]"
+                            >
+                              <MapPin className="h-3 w-3" /> Track
+                            </a>
                             <a
                               href={`/api/orders/${o.id}/invoice?tenantId=${encodeURIComponent(snapshot.tenant.id)}`}
                               target="_blank"

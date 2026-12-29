@@ -15,9 +15,17 @@ import { processInboundMessage } from '@/lib/agent-engine';
 import {
   approveOrderWorkflow,
   dispatchOrderWorkflow,
+  markDeliveredWorkflow,
   markPaidWorkflow,
   rejectOrderWorkflow,
 } from '@/lib/workflows';
+import {
+  DEFAULT_MILL_COORDS,
+  driverGpsSessionKey,
+  estimateTempoEtaMinutes,
+  haversineKm,
+  type DriverGpsPoint,
+} from '@/lib/tracking';
 import { generateInvoicePdfBuffer } from '@/lib/invoice';
 import QRCode from 'qrcode';
 import { buildUpiLink } from '@/lib/utils';
@@ -166,6 +174,98 @@ app.post('/orders/:id/paid', async (c) => {
   if (!tenant) return c.json({ error: 'Tenant not found' }, 404);
   const order = await markPaidWorkflow(tenant, c.req.param('id'));
   return c.json({ ok: true, order });
+});
+
+app.post('/orders/:id/deliver', async (c) => {
+  const tenantId = c.req.query('tenantId') || RICE_MILL_TENANT_ID;
+  const tenant = await repo.getTenant(tenantId);
+  if (!tenant) return c.json({ error: 'Tenant not found' }, 404);
+  const order = await markDeliveredWorkflow(tenant, c.req.param('id'));
+  return c.json({ ok: true, order });
+});
+
+// Live Uber-style Tracking snapshot (public read-only link for customer & driver)
+app.get('/orders/:id/tracking', async (c) => {
+  const tenantId = c.req.query('tenantId') || RICE_MILL_TENANT_ID;
+  const [tenant, order] = await Promise.all([
+    repo.getTenant(tenantId),
+    repo.getOrder(tenantId, c.req.param('id')),
+  ]);
+  if (!tenant || !order) return c.json({ error: 'Order not found' }, 404);
+  const rawGps = await repo.getDraft(tenantId, driverGpsSessionKey(order.id));
+  const driverGps =
+    typeof (rawGps as Record<string, unknown>).lat === 'number' &&
+    typeof (rawGps as Record<string, unknown>).lng === 'number'
+      ? (rawGps as unknown as DriverGpsPoint)
+      : null;
+
+  const destination =
+    order.deliveryLat != null && order.deliveryLng != null
+      ? { lat: order.deliveryLat, lng: order.deliveryLng, label: order.deliveryArea || 'Drop Pin' }
+      : null;
+
+  const activePoint = driverGps || DEFAULT_MILL_COORDS;
+  const distanceKm = destination ? haversineKm(activePoint, destination) : null;
+  const etaMinutes = distanceKm != null ? estimateTempoEtaMinutes(distanceKm) : null;
+
+  return c.json({
+    order: {
+      id: order.id,
+      orderNumber: order.orderNumber,
+      status: order.status,
+      paymentStatus: order.paymentStatus,
+      paymentMethod: order.paymentMethod,
+      totalAmount: order.totalAmount,
+      deliveryArea: order.deliveryArea,
+      deliveryAddress: order.deliveryAddress,
+      customerName: order.customerName,
+      items: order.items.map((i) => ({
+        name: i.productName,
+        unitLabel: i.unitLabel,
+        qty: i.qty,
+      })),
+      updatedAt: order.updatedAt,
+    },
+    tenant: {
+      id: tenant.id,
+      name: tenant.name,
+      city: tenant.city,
+      driverName: tenant.driverName,
+      ownerPhone: tenant.ownerPhone,
+    },
+    mill: DEFAULT_MILL_COORDS,
+    destination,
+    driverGps,
+    distanceKm,
+    etaMinutes,
+  });
+});
+
+// Driver live GPS ping (from mobile browser navigator.geolocation)
+app.post('/orders/:id/location', async (c) => {
+  const tenantId = c.req.query('tenantId') || RICE_MILL_TENANT_ID;
+  const body = await c.req.json().catch(() => ({}));
+  const parsed = z
+    .object({
+      lat: z.number().min(-90).max(90),
+      lng: z.number().min(-180).max(180),
+      heading: z.number().nullable().optional(),
+      driverName: z.string().optional(),
+    })
+    .safeParse(body);
+  if (!parsed.success) return c.json({ error: 'Invalid GPS coordinates' }, 400);
+  const order = await repo.getOrder(tenantId, c.req.param('id'));
+  if (!order) return c.json({ error: 'Order not found' }, 404);
+
+  const point: DriverGpsPoint = {
+    lat: parsed.data.lat,
+    lng: parsed.data.lng,
+    heading: parsed.data.heading ?? null,
+    driverName: parsed.data.driverName,
+    updatedAt: new Date().toISOString(),
+  };
+  await repo.setDraft(tenantId, driverGpsSessionKey(order.id), point as unknown as Record<string, unknown>);
+  return c.json({ ok: true, driverGps: point });
 });
 
 // Real scannable UPI QR PNG for instant in-chat WhatsApp payments

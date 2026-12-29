@@ -428,6 +428,8 @@ export async function dispatchOrderWorkflow(params: {
   const itemList = updated.items.map((i) => `${i.qty}× ${i.productName} (${i.unitLabel})`).join(', ');
   let driverMessage: ChatMessage | null = null;
 
+  const trackBase = `${appConfig.appUrl}/track/${updated.id}?tenantId=${encodeURIComponent(params.tenant.id)}`;
+
   if (params.tenant.driverPhone) {
     const driverMaps =
       updated.deliveryLat != null && updated.deliveryLng != null
@@ -438,7 +440,8 @@ export async function dispatchOrderWorkflow(params: {
       `Load: ${itemList}`,
       `Drop: ${updated.customerName} (${updated.customerPhone})`,
       `Area: ${updated.deliveryAddress || updated.deliveryArea || 'Hyderabad'}`,
-      driverMaps ? `Open Map: ${driverMaps}` : null,
+      driverMaps ? `Google Maps: ${driverMaps}` : null,
+      `Live Driver Panel: ${trackBase}&role=driver`,
       updated.paymentStatus === 'unpaid'
         ? `Collect: ₹${updated.totalAmount.toLocaleString('en-IN')} (${updated.paymentMethod.toUpperCase()})`
         : 'Payment: ✅ ALREADY PAID',
@@ -467,25 +470,29 @@ export async function dispatchOrderWorkflow(params: {
       },
     });
 
-    await sendWhatsAppCloudMessage({
-      to: params.tenant.driverPhone,
-      body: driverText,
-    });
+    if (updated.sourceChannel === 'whatsapp') {
+      await sendWhatsAppCloudMessage({
+        to: params.tenant.driverPhone,
+        body: driverText,
+      });
+    }
   }
 
   const customerMessage = await repo.addMessage(params.tenant.id, {
     phone: updated.customerPhone,
     role: 'agent',
     direction: 'outbound',
-    content: `🚚 *Out for Delivery!* Order *#${updated.orderNumber}* (${itemList}) is on the way${params.tenant.driverName ? ` with ${params.tenant.driverName}` : ''}.`,
+    content: `🚚 *Out for Delivery!*\nOrder *#${updated.orderNumber}* (${itemList}) is on the way${params.tenant.driverName ? ` with ${params.tenant.driverName}` : ''}.\n\n📍 Track live on map:\n${trackBase}`,
     messageType: 'text',
     meta: { engine: 'system', orderId: updated.id, orderNumber: updated.orderNumber, driverNotified: Boolean(driverMessage) },
   });
 
-  await sendWhatsAppCloudMessage({
-    to: updated.customerPhone,
-    body: customerMessage.content,
-  });
+  if (updated.sourceChannel === 'whatsapp') {
+    await sendWhatsAppCloudMessage({
+      to: updated.customerPhone,
+      body: customerMessage.content,
+    });
+  }
 
   await repo.addEvent(
     params.tenant.id,
@@ -503,6 +510,33 @@ export async function dispatchOrderWorkflow(params: {
   );
 
   return { order: updated, customerMessage, driverMessage };
+}
+
+export async function markDeliveredWorkflow(tenant: Tenant, orderId: string): Promise<Order> {
+  const existing = await repo.getOrder(tenant.id, orderId);
+  if (!existing) throw new Error('Order not found');
+  const updated = await repo.updateOrder(tenant.id, existing.id, { status: 'delivered' });
+  if (!updated) throw new Error('Failed to mark order delivered');
+
+  const deliveredText = `✅ *Delivered!* Order *#${updated.orderNumber}* has been delivered.\nThank you for ordering from *${tenant.name}*! Reply *Hi* anytime to reorder.`;
+  await repo.addMessage(tenant.id, {
+    phone: updated.customerPhone,
+    role: 'agent',
+    direction: 'outbound',
+    content: deliveredText,
+    messageType: 'text',
+    meta: { engine: 'system', orderId: updated.id, orderNumber: updated.orderNumber },
+  });
+  if (existing.sourceChannel === 'whatsapp') {
+    await sendWhatsAppCloudMessage({ to: updated.customerPhone, body: deliveredText });
+  }
+  await repo.addEvent(
+    tenant.id,
+    'order_delivered',
+    `#${updated.orderNumber} delivered to ${updated.customerName} (${updated.deliveryArea || tenant.city})`,
+    { orderId: updated.id }
+  );
+  return updated;
 }
 
 export async function markPaidWorkflow(tenant: Tenant, orderId: string): Promise<Order> {
