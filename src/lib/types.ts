@@ -136,6 +136,7 @@ export interface MessageMeta {
   header?: string;
   headerImageUrl?: string;
   qrImageUrl?: string;
+  requestLocation?: boolean;
   footer?: string;
   invoiceUrl?: string;
   invoiceFilename?: string;

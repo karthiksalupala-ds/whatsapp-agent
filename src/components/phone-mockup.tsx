@@ -256,6 +256,14 @@ export function PhoneMockup({
                     </div>
                   </div>
 
+                  {/* Native Uber-style GPS Location Request hint */}
+                  {msg.meta?.requestLocation && (
+                    <div className="mt-1 inline-flex items-center gap-1.5 rounded-lg border border-[#0E8A4D]/40 bg-white px-3 py-1.5 text-[11.5px] font-semibold text-[#0E8A4D] shadow-xs">
+                      <MapPin className="h-3.5 w-3.5" />
+                      Send location (GPS Pin)
+                    </div>
+                  )}
+
                   {/* Interactive WhatsApp quick-reply buttons */}
                   {msg.meta?.buttons && msg.meta.buttons.length > 0 && (
                     <div className="mt-1 flex flex-wrap gap-1">

@@ -130,10 +130,16 @@ export async function submitOrderAndAlertOwner(params: {
     )
     .join('\n');
 
+  const mapsLink =
+    order.deliveryLat != null && order.deliveryLng != null
+      ? `https://maps.google.com/?q=${order.deliveryLat},${order.deliveryLng}`
+      : null;
+
   const ownerText = [
     `🔔 *New Order #${order.orderNumber}* — awaiting approval`,
     `Customer: ${order.customerName} (${order.customerPhone})`,
     order.deliveryArea ? `Area: ${order.deliveryArea}` : null,
+    mapsLink ? `Map Pin: ${mapsLink}` : null,
     '',
     itemLines,
     `Delivery: ${order.deliveryFee === 0 ? 'FREE' : `₹${order.deliveryFee}`}`,
@@ -423,15 +429,22 @@ export async function dispatchOrderWorkflow(params: {
   let driverMessage: ChatMessage | null = null;
 
   if (params.tenant.driverPhone) {
+    const driverMaps =
+      updated.deliveryLat != null && updated.deliveryLng != null
+        ? `https://maps.google.com/?q=${updated.deliveryLat},${updated.deliveryLng}`
+        : null;
     const driverText = [
       `🚚 *Dispatch #${updated.orderNumber}*`,
       `Load: ${itemList}`,
       `Drop: ${updated.customerName} (${updated.customerPhone})`,
       `Area: ${updated.deliveryAddress || updated.deliveryArea || 'Hyderabad'}`,
+      driverMaps ? `Open Map: ${driverMaps}` : null,
       updated.paymentStatus === 'unpaid'
         ? `Collect: ₹${updated.totalAmount.toLocaleString('en-IN')} (${updated.paymentMethod.toUpperCase()})`
         : 'Payment: ✅ ALREADY PAID',
-    ].join('\n');
+    ]
+      .filter(Boolean)
+      .join('\n');
 
     driverMessage = await repo.addMessage(params.tenant.id, {
       phone: params.tenant.driverPhone,

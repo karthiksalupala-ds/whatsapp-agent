@@ -16,6 +16,7 @@ export async function sendWhatsAppCloudMessage(params: {
   body: string;
   buttons?: InteractiveButton[];
   listMenu?: InteractiveListMenu;
+  requestLocation?: boolean;
   header?: string;
   headerImageUrl?: string;
   footer?: string;
@@ -55,6 +56,17 @@ export async function sendWhatsAppCloudMessage(params: {
       image: {
         link: params.imageUrl,
         caption: params.body.slice(0, 1024),
+      },
+    };
+  } else if (params.requestLocation) {
+    payload = {
+      messaging_product: 'whatsapp',
+      to: cleanTo,
+      type: 'interactive',
+      interactive: {
+        type: 'location_request_message',
+        body: { text: params.body.slice(0, 1024) },
+        action: { name: 'send_location' },
       },
     };
   } else if (params.listMenu && params.listMenu.sections.length > 0) {

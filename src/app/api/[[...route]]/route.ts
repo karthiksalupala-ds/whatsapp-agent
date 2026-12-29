@@ -183,8 +183,8 @@ app.get('/orders/:id/qr.png', async (c) => {
     note: `Order ${order.orderNumber}`,
   });
   const qrBuffer = await QRCode.toBuffer(upiLink, {
-    width: 520,
-    margin: 3,
+    width: 380,
+    margin: 6,
     color: { dark: '#0F172A', light: '#FFFFFF' },
   });
   return new Response(new Uint8Array(qrBuffer), {

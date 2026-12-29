@@ -45,8 +45,17 @@ async function main() {
     sourceChannel: 'simulator',
   });
   assert(r3.replies[0].content.includes('2,900'), 'Should add 2 bags = ₹2,900');
-  assert(r3.replies[0].content.includes('Which area'), 'Should ask Hyderabad delivery area');
+  assert(r3.replies[0].meta?.requestLocation === true, 'Should send native GPS location request button');
   console.log('4) "Nak 2 bags kavali" -> area prompt OK');
+
+  const rHyd = await processInboundMessage({
+    tenantId: RICE_MILL_TENANT_ID,
+    fromPhone: TEST_PHONE,
+    text: 'hyd',
+    sourceChannel: 'simulator',
+  });
+  assert(rHyd.replies[0].meta?.requestLocation === true, 'Vague "hyd" should trigger native GPS location request button');
+  console.log('4b) Vague "hyd" rejected -> native Send location GPS button OK');
 
   const r4 = await processInboundMessage({
     tenantId: RICE_MILL_TENANT_ID,

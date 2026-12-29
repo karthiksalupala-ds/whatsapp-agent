@@ -154,7 +154,7 @@ function buildCatalogListMenu(products: Product[]): InteractiveListMenu {
       return {
         id: `pick_${p.id}`,
         title: shortName,
-        description: `₹${p.retailPrice} retail · ₹${p.wholesalePrice} (${p.wholesaleMinQty}+ bags) · Stock: ${p.stockQty}`.slice(
+        description: `₹${p.retailPrice.toLocaleString('en-IN')} · ₹${p.wholesalePrice.toLocaleString('en-IN')} (${p.wholesaleMinQty}+) · ${p.stockQty} left`.slice(
           0,
           72
         ),
@@ -171,16 +171,14 @@ function formatCartBlock(tenant: Tenant, products: Product[], draft: Conversatio
   const q = calculateQuote(tenant, products, draft.items);
   const lines = q.lines.map(
     (l) =>
-      `• ${l.qty}× *${l.product.name}* (${l.product.unitLabel})\n  ₹${l.unitPrice}/bag ${l.pricingTier === 'wholesale' ? '(Wholesale)' : ''} = ₹${l.lineTotal.toLocaleString('en-IN')}`
+      `• ${l.qty}× *${l.product.name}* (${l.product.unitLabel.replace(' bag', '')}) — ₹${l.lineTotal.toLocaleString('en-IN')}${l.pricingTier === 'wholesale' ? ' _wholesale_' : ''}`
   );
   return [
     ...lines,
-    '',
-    `Subtotal: ₹${q.subtotal.toLocaleString('en-IN')}`,
-    `Delivery: ${q.deliveryNote}`,
+    `Delivery: ${q.deliveryFee === 0 ? '*FREE*' : `₹${q.deliveryFee}`}`,
     `*Total: ₹${q.totalAmount.toLocaleString('en-IN')}*`,
-    draft.deliveryArea ? `📍 Area: *${draft.deliveryArea}*` : null,
-    draft.paymentMethod ? `💳 Payment: *${draft.paymentMethod === 'upi' ? 'UPI / Online' : 'Cash on Delivery'}*` : null,
+    draft.deliveryArea ? `📍 ${draft.deliveryArea}` : null,
+    draft.paymentMethod ? `💳 ${draft.paymentMethod === 'upi' ? 'UPI / Online' : 'Cash on Delivery'}` : null,
   ]
     .filter((x): x is string => x !== null)
     .join('\n');
@@ -226,13 +224,26 @@ function getWelcomeBannerUrl(): string {
   return `${appConfig.appUrl}/images/welcome-banner.jpg`;
 }
 
+function isVagueLocation(text: string): boolean {
+  const cleaned = text.toLowerCase().replace(/[^a-z\s]/g, '').trim();
+  return /^(hyd|hyderabad|hyderbad|sec|secunderabad|telangana|ts|tg|india|home|here|near|shop|delivery|my home|my house)$/.test(
+    cleaned
+  );
+}
+
 function getProductImageUrl(product: Product): string {
   const name = `${product.sku} ${product.name}`.toLowerCase();
   if (name.includes('basmati') || name.includes('bas-')) {
     return `${appConfig.appUrl}/images/basmati.jpg`;
   }
   if (name.includes('hmt') || name.includes('kolam')) {
-    return `${appConfig.appUrl}/images/welcome-banner.jpg`;
+    return `${appConfig.appUrl}/images/hmt-kolam.jpg`;
+  }
+  if (name.includes('boiled') || name.includes('bld-')) {
+    return `${appConfig.appUrl}/images/boiled-rice.jpg`;
+  }
+  if (name.includes('brown') || name.includes('brn-')) {
+    return `${appConfig.appUrl}/images/brown-rice.jpg`;
   }
   return `${appConfig.appUrl}/images/sona-masoori.jpg`;
 }
@@ -266,13 +277,14 @@ async function sendAndStoreReply(params: {
   content: string;
   buttons?: InteractiveButton[];
   listMenu?: InteractiveListMenu;
+  requestLocation?: boolean;
   header?: string;
   headerImageUrl?: string;
   footer?: string;
   engine: 'gemini' | 'openrouter' | 'local-engine' | 'system';
   sourceChannel: 'whatsapp' | 'simulator';
 }): Promise<ChatMessage> {
-  const messageType = params.listMenu || params.buttons ? 'interactive' : 'text';
+  const messageType = params.listMenu || params.buttons || params.requestLocation ? 'interactive' : 'text';
   const saved = await repo.addMessage(params.tenant.id, {
     phone: params.toPhone,
     role: 'agent',
@@ -283,6 +295,7 @@ async function sendAndStoreReply(params: {
       engine: params.engine,
       ...(params.buttons ? { buttons: params.buttons } : {}),
       ...(params.listMenu ? { listMenu: params.listMenu } : {}),
+      ...(params.requestLocation ? { requestLocation: true } : {}),
       ...(params.header ? { header: params.header } : {}),
       ...(params.headerImageUrl ? { headerImageUrl: params.headerImageUrl } : {}),
       ...(params.footer ? { footer: params.footer } : {}),
@@ -295,6 +308,7 @@ async function sendAndStoreReply(params: {
       body: params.content,
       buttons: params.buttons,
       listMenu: params.listMenu,
+      requestLocation: params.requestLocation,
       header: params.header,
       headerImageUrl: params.headerImageUrl,
       footer: params.footer,
@@ -323,14 +337,8 @@ async function advanceCartReply(params: {
     const reply = await sendAndStoreReply({
       tenant,
       toPhone: phone,
-      header: 'Step 1 of 2 · Delivery Area',
-      content: `${prefix}${block}\n\nWhich area in Hyderabad should we deliver to? Type your area (e.g. Uppal, KPHB) or share your Location Pin 📍.`,
-      footer: `Free delivery on ${tenant.freeDeliveryMinBags}+ bags`,
-      buttons: [
-        { id: 'cmd_catalog', title: 'Add More Rice' },
-        { id: 'cmd_change_qty', title: 'Change Qty' },
-        { id: 'cancel_draft', title: 'Cancel' },
-      ],
+      content: `${prefix}${block}\n\nTap *Send location* below to drop your exact GPS pin (like Uber/Swiggy) — or type your full area & landmark.`,
+      requestLocation: true,
       engine: params.engine,
       sourceChannel,
     });
@@ -343,13 +351,11 @@ async function advanceCartReply(params: {
     const reply = await sendAndStoreReply({
       tenant,
       toPhone: phone,
-      header: 'Step 2 of 2 · Payment Mode',
-      content: `${prefix}${block}\n\nHow would you like to pay?`,
-      footer: 'Tap a button below',
+      content: `${prefix}${block}\n\nChoose payment method:`,
       buttons: [
         { id: 'pay_upi', title: 'UPI / Online' },
         { id: 'pay_cod', title: 'Cash on Delivery' },
-        { id: 'cancel_draft', title: 'Cancel' },
+        { id: 'cmd_catalog', title: 'Add More Rice' },
       ],
       engine: params.engine,
       sourceChannel,
@@ -363,9 +369,8 @@ async function advanceCartReply(params: {
   const reply = await sendAndStoreReply({
     tenant,
     toPhone: phone,
-    header: 'Confirm Your Order',
-    content: `${prefix}${block}\n\nReady to place this order for owner approval?`,
-    footer: 'PDF Bill + UPI QR arrives on approval',
+    content: `${prefix}${block}\n\nConfirm to send this order for owner approval?`,
+    footer: 'PDF Bill + UPI QR after approval',
     buttons: [
       { id: 'confirm_order', title: 'Confirm Order' },
       { id: 'cmd_change_qty', title: 'Change Qty' },
@@ -999,8 +1004,8 @@ export async function processInboundMessage(
         headerImageUrl: getProductImageUrl(p),
         header: `${p.name} (${p.unitLabel})`,
         content: isTelugu(draft)
-          ? `*${p.name} (${p.unitLabel})*\nరిటైల్: *₹${p.retailPrice}/బస్తా*\nహోల్‌సేల్ (${p.wholesaleMinQty}+): *₹${p.wholesalePrice}/బస్తా*\nస్టాక్: ${p.stockQty} బస్తాలు\n\nఎన్ని బస్తాలు కావాలి?`
-          : `*${p.name} (${p.unitLabel})*\nRetail: *₹${p.retailPrice}/bag*\nWholesale (${p.wholesaleMinQty}+ bags): *₹${p.wholesalePrice}/bag*\nIn stock: ${p.stockQty} bags\n\nTap quantity below or type a number:`,
+          ? `*${p.name}* (${p.unitLabel})\nరిటైల్ ₹${p.retailPrice.toLocaleString('en-IN')} · హోల్‌సేల్ (${p.wholesaleMinQty}+) ₹${p.wholesalePrice.toLocaleString('en-IN')}\nస్టాక్: ${p.stockQty}`
+          : `*${p.name}* (${p.unitLabel})\nRetail ₹${p.retailPrice.toLocaleString('en-IN')} · Wholesale (${p.wholesaleMinQty}+) ₹${p.wholesalePrice.toLocaleString('en-IN')}\n${p.stockQty} bags in stock`,
         buttons: [
           { id: 'qty_1', title: isTelugu(draft) ? '1 బస్తా' : '1 Bag' },
           { id: 'qty_2', title: isTelugu(draft) ? '2 బస్తాలు' : '2 Bags' },
@@ -1224,8 +1229,8 @@ export async function processInboundMessage(
       headerImageUrl: getProductImageUrl(matchedProduct),
       header: `${matchedProduct.name} (${matchedProduct.unitLabel})`,
       content: isTelugu(draft)
-        ? `*${matchedProduct.name} (${matchedProduct.unitLabel})*\nరిటైల్: *₹${matchedProduct.retailPrice}/బస్తా*\nహోల్‌సేల్ (${matchedProduct.wholesaleMinQty}+): *₹${matchedProduct.wholesalePrice}/బస్తా*\nస్టాక్: ${matchedProduct.stockQty} బస్తాలు\n\nఎన్ని బస్తాలు కావాలి?`
-        : `*${matchedProduct.name} (${matchedProduct.unitLabel})*\nRetail: *₹${matchedProduct.retailPrice}/bag*\nWholesale (${matchedProduct.wholesaleMinQty}+ bags): *₹${matchedProduct.wholesalePrice}/bag*\nIn stock: ${matchedProduct.stockQty} bags\n\nHow many bags do you need?`,
+        ? `*${matchedProduct.name}* (${matchedProduct.unitLabel})\nరిటైల్ ₹${matchedProduct.retailPrice.toLocaleString('en-IN')} · హోల్‌సేల్ (${matchedProduct.wholesaleMinQty}+) ₹${matchedProduct.wholesalePrice.toLocaleString('en-IN')}\nస్టాక్: ${matchedProduct.stockQty}`
+        : `*${matchedProduct.name}* (${matchedProduct.unitLabel})\nRetail ₹${matchedProduct.retailPrice.toLocaleString('en-IN')} · Wholesale (${matchedProduct.wholesaleMinQty}+) ₹${matchedProduct.wholesalePrice.toLocaleString('en-IN')}\n${matchedProduct.stockQty} bags in stock`,
       buttons: [
         { id: 'qty_1', title: isTelugu(draft) ? '1 బస్తా' : '1 Bag' },
         { id: 'qty_2', title: isTelugu(draft) ? '2 బస్తాలు' : '2 Bags' },
@@ -1282,8 +1287,19 @@ export async function processInboundMessage(
     return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
   }
 
-  // 3f. Delivery area reply ("Uppal, Hyderabad") when cart exists!
-  if ((detectedArea || draft.stage === 'awaiting_area') && draft.items && draft.items.length > 0 && rawText.length >= 3 && rawText.length <= 80 && !/(rate|price|hi|hello)/i.test(lower)) {
+  // 3f. Delivery area reply — reject vague single words like "hyd" and ask for GPS pin!
+  if ((detectedArea || draft.stage === 'awaiting_area') && draft.items && draft.items.length > 0 && rawText.length >= 2 && rawText.length <= 100 && !/(rate|price|hi|hello)/i.test(lower)) {
+    if (isVagueLocation(rawText)) {
+      const reply = await sendAndStoreReply({
+        tenant,
+        toPhone: customer.phone,
+        content: `*"${rawText}"* is too broad for our driver to find! 📍\n\nTap *Send location* below to drop your exact pin on the map (or type area + landmark, e.g. _KPHB Phase 3, Near Metro_).`,
+        requestLocation: true,
+        engine: 'local-engine',
+        sourceChannel: input.sourceChannel,
+      });
+      return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
+    }
     draft = {
       ...draft,
       deliveryArea: detectedArea?.label || rawText,
@@ -1326,11 +1342,10 @@ export async function processInboundMessage(
       tenant,
       toPhone: customer.phone,
       headerImageUrl: getWelcomeBannerUrl(),
-      header: tenant.name,
       content:
         lang === 'te'
-          ? `నమస్కారం! 🙏 *${tenant.name}*\nతాజాగా మిల్లింగ్ చేసిన బియ్యం ${tenant.city} అంతటా డెలివరీ.\n\nకింది బటన్ నొక్కండి లేదా వాయిస్ నోట్ పంపండి!`
-          : `*${tenant.name}* · ${tenant.city} 🌾\nNamaskaram! Fresh milled rice delivered to your doorstep.\n\nTap a button below or send a Telugu / English voice note.`,
+          ? `నమస్కారం! 🙏 *${tenant.name}*\nతాజా బియ్యం బస్తాలు నేరుగా మీ ఇంటి వద్దకే.`
+          : `*${tenant.name}*\nFresh milled rice delivered across ${tenant.city}.`,
       footer:
         lang === 'te'
           ? `${tenant.freeDeliveryMinBags}+ బస్తాలకు ఫ్రీ డెలివరీ`
