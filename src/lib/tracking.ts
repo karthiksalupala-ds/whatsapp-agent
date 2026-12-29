@@ -37,3 +37,45 @@ export function estimateTempoEtaMinutes(distanceKm: number): number {
 export function driverGpsSessionKey(orderId: string): string {
   return `driver_gps:${orderId}`;
 }
+
+// Free OpenStreetMap Nominatim reverse geocoding so WhatsApp GPS pins display
+// real Hyderabad street/colony names (e.g. "Sai Nagar Colony, Medipalli")
+// instead of generic "Shared Pin".
+export async function reverseGeocodeArea(
+  lat: number,
+  lng: number
+): Promise<string | null> {
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  try {
+    const url = `https://nominatim.openstreetmap.org/reverse?format=json&lat=${lat}&lon=${lng}&zoom=17&addressdetails=1`;
+    const res = await fetch(url, {
+      headers: {
+        'User-Agent': 'KaryaFlow-WhatsApp-Agent/1.0',
+        Accept: 'application/json',
+      },
+      signal: AbortSignal.timeout(4000),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      address?: Record<string, string | undefined>;
+      name?: string;
+    };
+    const a = data.address || {};
+    const primary =
+      a.neighbourhood ||
+      a.suburb ||
+      a.residential ||
+      a.road ||
+      data.name ||
+      '';
+    const secondary =
+      a.suburb && a.suburb !== primary
+        ? a.suburb
+        : a.city_district || a.town || a.village || a.city || '';
+    const parts = [primary, secondary].map((s) => (s || '').trim()).filter(Boolean);
+    if (parts.length > 0) return parts.join(', ').slice(0, 80);
+    return null;
+  } catch {
+    return null;
+  }
+}

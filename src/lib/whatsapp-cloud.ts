@@ -132,6 +132,7 @@ export async function sendWhatsAppCloudMessage(params: {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(10000),
     });
     if (!res.ok) {
       const errText = await res.text();
@@ -175,6 +176,7 @@ export async function sendWhatsAppLocationPin(params: {
           address: (params.address || 'Hyderabad').slice(0, 200),
         },
       }),
+      signal: AbortSignal.timeout(10000),
     });
     if (!res.ok) {
       const errText = await res.text();

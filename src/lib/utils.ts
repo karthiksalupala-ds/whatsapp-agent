@@ -67,6 +67,51 @@ export function csvEscape(value: string | number | null | undefined): string {
   return s;
 }
 
+export function formatIndianPhone(phone?: string | null): string {
+  if (!phone) return '';
+  const digits = phone.replace(/[^\d]/g, '');
+  if (digits.length === 12 && digits.startsWith('91')) {
+    return `+91 ${digits.slice(2, 7)} ${digits.slice(7)}`;
+  }
+  if (digits.length === 10) {
+    return `+91 ${digits.slice(0, 5)} ${digits.slice(5)}`;
+  }
+  return phone.startsWith('+') ? phone : `+${digits}`;
+}
+
+export function cleanDriverLabel(name?: string | null): string {
+  if (!name) return 'Delivery Driver';
+  return name.replace(/\s*\([^)]*\)\s*/g, ' ').trim() || 'Delivery Driver';
+}
+
+export function cleanProductDisplayName(name: string, unitLabel: string): string {
+  const size = unitLabel.replace(/\s*bag$/i, '').trim();
+  const base = name.replace(/\s*\(Old\)/i, ' (Old)').trim();
+  return `${base} · ${size}`;
+}
+
+export function escapeWaText(text: string): string {
+  return text.replace(/[*_~`]/g, '');
+}
+
+export function sanitizeWhatsAppMarkdown(text: string): string {
+  let out = text
+    .replace(/\bprod_[a-z0-9_]+\b/gi, '')
+    .replace(/\*\*([^*\n]+)\*\*/g, '*$1*')
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/\bcard\s*\/\s*/gi, '')
+    .replace(/\s*\/\s*card\b/gi, '')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim();
+
+  // Fix unbalanced stray asterisks so WhatsApp never renders literal "*Name*"
+  const starCount = (out.match(/\*/g) || []).length;
+  if (starCount % 2 !== 0) {
+    out = out.replace(/\*/g, '');
+  }
+  return out;
+}
+
 export const HYDERABAD_LOCATIONS = [
   { label: 'Kukatpally Housing Board (KPHB)', lat: 17.4948, lng: 78.3996 },
   { label: 'Miyapur Main Road', lat: 17.4968, lng: 78.3614 },

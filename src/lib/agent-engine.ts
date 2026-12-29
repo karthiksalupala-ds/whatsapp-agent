@@ -14,7 +14,16 @@ import {
   rejectOrderWorkflow,
   submitOrderAndAlertOwner,
 } from './workflows';
-import { HYDERABAD_LOCATIONS } from './utils';
+import {
+  cleanDriverLabel,
+  cleanProductDisplayName,
+  escapeWaText,
+  formatIndianPhone,
+  HYDERABAD_LOCATIONS,
+  sanitizeWhatsAppMarkdown,
+} from './utils';
+import { reverseGeocodeArea } from './tracking';
+import { signOrderToken } from './auth';
 import { sendWhatsAppCloudMessage } from './whatsapp-cloud';
 import type {
   ChatMessage,
@@ -45,7 +54,7 @@ function matchProductInText(text: string, products: Product[]): Product | null {
   const wants10 = /\b10\s*k?g?\b/.test(lower);
   const wants25 = /\b25\s*k?g?\b/.test(lower);
 
-  const candidates = products.filter((p) => p.isActive);
+  const candidates = products.filter((p) => p.isActive && p.stockQty > 0);
   let best: { product: Product; score: number } | null = null;
 
   for (const p of candidates) {
@@ -73,7 +82,8 @@ function matchProductInText(text: string, products: Product[]): Product | null {
 
 function parseExplicitQuantity(text: string): number | null {
   const cleaned = normalizeTypoText(text)
-    .replace(/\b(10|25|50)\s*kg\b/gi, '')
+    .replace(/\b(10|25|50)\s*kgs?\b/gi, '')
+    .replace(/\b(?:phase|sector|plot|flat|floor|ward|gate|road|lane|block|shop|no\.?|street|pillar)\s*#?\s*\d{1,4}[a-z]?\b/gi, '')
     .replace(/\b(?:rs\.?|inr|₹)\s*\d{3,5}\b/gi, '')
     .replace(/\b\d{4,6}\b/g, ''); // ignore prices / pincodes
 
@@ -86,11 +96,13 @@ function parseExplicitQuantity(text: string): number | null {
   const m3 = cleaned.match(/\b([1-9]\d?)\b/);
   if (m3) return Math.min(200, Math.max(1, Number(m3[1])));
 
-  if (/\b(oka|one)\b/i.test(cleaned)) return 1;
-  if (/\b(rendu|two)\b/i.test(cleaned)) return 2;
-  if (/\b(moodu|three)\b/i.test(cleaned)) return 3;
-  if (/\b(nalugu|four)\b/i.test(cleaned)) return 4;
-  if (/\b(aidu|five)\b/i.test(cleaned)) return 5;
+  if (/\b(oka|one|ek)\b/i.test(cleaned)) return 1;
+  if (/\b(rendu|two|do)\b/i.test(cleaned)) return 2;
+  if (/\b(moodu|three|teen)\b/i.test(cleaned)) return 3;
+  if (/\b(nalugu|four|char)\b/i.test(cleaned)) return 4;
+  if (/\b(aidu|five|paanch)\b/i.test(cleaned)) return 5;
+  if (/\b(aaru|aru|six|chhe)\b/i.test(cleaned)) return 6;
+  if (/\b(edu|seven|saat)\b/i.test(cleaned)) return 7;
   return null;
 }
 
@@ -125,37 +137,59 @@ function detectHyderabadArea(text: string): { label: string; lat?: number; lng?:
 
 function detectPaymentMethod(text: string): PaymentMethod | undefined {
   const lower = text.toLowerCase().trim();
-  if (/\b(cod|cash|cash on delivery|door|offline|డెలివరీ)\b/i.test(lower)) return 'cod';
-  if (/\b(upi|online|gpay|google pay|phonepe|phone pe|paytm|qr|bank|digital)\b/i.test(lower))
-    return 'upi';
+  if (/[?]/.test(lower)) return undefined; // Never mutate payment on a question
+  const wantsCod = /\b(cod|cash|cash on delivery|offline)\b/i.test(lower);
+  const wantsUpi = /\b(upi|online|gpay|google pay|phonepe|phone pe|paytm|qr)\b/i.test(lower);
+  if (wantsCod && wantsUpi) return undefined; // Ambiguous ("UPI or cash?")
+  if (wantsCod) return 'cod';
+  if (wantsUpi) return 'upi';
   return undefined;
 }
 
 function isAffirmative(text: string): boolean {
-  return /^(yes|yeah|yep|yup|ok|okay|confirm|done|sure|avunu|chey|cheyandi|ha|haa|proceed|place order|book)\b/i.test(
-    text.trim()
+  const t = text.trim();
+  const wordCount = t.split(/\s+/).filter(Boolean).length;
+  if (wordCount > 3) return false; // Never submit on "yes add 2 basmati"
+  return /^(yes|yeah|yep|yup|ok|okay|confirm|done|sure|avunu|chey|cheyandi|ha|haa|proceed|place order|book)(\s+(order|please|bro|sir|anna|confirm))?[.!]?$/i.test(
+    t
   );
 }
 
 function isGreeting(text: string): boolean {
-  return /^(hi|hii+|hello|hey|namaste|namaskaram|start|menu|home|good morning|good evening)\b/i.test(
-    text.trim()
+  const t = text.trim();
+  const wordCount = t.split(/\s+/).filter(Boolean).length;
+  if (wordCount > 4) return false; // Never hijack "home delivery available?" or "menu for biryani?"
+  return /^(hi+|hello+|hey+|namaste|namaskaram|start|good\s+(morning|afternoon|evening)|హాయ్|హలో|నమస్కారం|నమస్తే)\b/i.test(
+    t
   );
+}
+
+function isMeaningfulAreaLabel(area?: string | null): boolean {
+  if (!area) return false;
+  const cleaned = area.trim().toLowerCase();
+  if (cleaned.length < 3) return false;
+  return !/^(shared pin|shared whatsapp pin|hyd|hyderabad|telangana|ts|tg|home|here)$/i.test(cleaned);
 }
 
 function buildCatalogListMenu(products: Product[]): InteractiveListMenu {
   const rows = products
-    .filter((p) => p.isActive)
+    .filter((p) => p.isActive && p.stockQty > 0)
     .slice(0, 10)
     .map((p) => {
-      const shortName = `${p.name.replace(' (Old)', '').replace(' Premium', '').replace('Single Polish ', '')} ${p.unitLabel.replace(' bag', '')}`.slice(
-        0,
-        24
-      );
+      const size = p.unitLabel.replace(/\s*bag$/i, '').trim();
+      const base = p.name
+        .replace(/\s*\(Old\)/i, '')
+        .replace(/\s*Premium/i, '')
+        .replace(/\s*Everyday/i, '')
+        .replace(/Single Polish\s*/i, '')
+        .replace(/Telangana\s*/i, '')
+        .trim();
+      const maxBase = Math.max(8, 24 - size.length - 1);
+      const shortName = `${base.slice(0, maxBase)} ${size}`.slice(0, 24);
       return {
         id: `pick_${p.id}`,
         title: shortName,
-        description: `₹${p.retailPrice.toLocaleString('en-IN')} · ₹${p.wholesalePrice.toLocaleString('en-IN')} (${p.wholesaleMinQty}+) · ${p.stockQty} left`.slice(
+        description: `Retail ₹${p.retailPrice.toLocaleString('en-IN')} · WS ₹${p.wholesalePrice.toLocaleString('en-IN')} (${p.wholesaleMinQty}+) · ${p.stockQty} left`.slice(
           0,
           72
         ),
@@ -172,13 +206,18 @@ function formatCartBlock(tenant: Tenant, products: Product[], draft: Conversatio
   const q = calculateQuote(tenant, products, draft.items);
   const lines = q.lines.map(
     (l) =>
-      `• ${l.qty}× *${l.product.name}* (${l.product.unitLabel.replace(' bag', '')}) — ₹${l.lineTotal.toLocaleString('en-IN')}${l.pricingTier === 'wholesale' ? ' _wholesale_' : ''}`
+      `• ${l.qty}× *${cleanProductDisplayName(l.product.name, l.product.unitLabel)}* — ₹${l.lineTotal.toLocaleString('en-IN')}${l.pricingTier === 'wholesale' ? ' _wholesale_' : ''}`
   );
+  const cleanArea = isMeaningfulAreaLabel(draft.deliveryArea)
+    ? draft.deliveryArea
+    : draft.deliveryLat != null
+      ? 'Map pin saved'
+      : null;
   return [
     ...lines,
-    `Delivery: ${q.deliveryFee === 0 ? '*FREE*' : `₹${q.deliveryFee}`}`,
+    `Delivery: ${q.deliveryFee === 0 ? '*FREE*' : `₹${q.deliveryFee.toLocaleString('en-IN')}`}`,
     `*Total: ₹${q.totalAmount.toLocaleString('en-IN')}*`,
-    draft.deliveryArea ? `📍 ${draft.deliveryArea}` : null,
+    cleanArea ? `📍 ${cleanArea}` : null,
     draft.paymentMethod ? `💳 ${draft.paymentMethod === 'upi' ? 'UPI / Online' : 'Cash on Delivery'}` : null,
   ]
     .filter((x): x is string => x !== null)
@@ -206,6 +245,7 @@ function isDirectCatalogRequest(rawText: string): boolean {
 }
 
 function shortOrderButtonLabel(product: Product): string {
+  const size = product.unitLabel.replace(/\s*bag$/i, '').trim();
   const clean = product.name
     .replace(/\s*\(Old\)/i, '')
     .replace(/\s*Premium/i, '')
@@ -213,7 +253,8 @@ function shortOrderButtonLabel(product: Product): string {
     .replace(/Single Polish\s*/i, '')
     .replace(/Telangana\s*/i, '')
     .trim();
-  return `Order ${clean}`.slice(0, 20);
+  const maxClean = Math.max(6, 20 - 6 - size.length - 1);
+  return `Order ${clean.slice(0, maxClean)} ${size}`.slice(0, 20);
 }
 
 const CART_EXPIRY_MS = 2 * 60 * 60 * 1000; // 2 hours
@@ -242,7 +283,7 @@ function stampDraft(draft: ConversationDraft): ConversationDraft {
 }
 
 function isDraftExpired(draft: ConversationDraft): boolean {
-  if (!draft.items?.length && !draft.pendingProductId) return false;
+  if (!draft.items?.length && !draft.pendingProductId && !draft.pendingQty) return false;
   if (!draft.lastUpdatedAt) return false;
   const ageMs = Date.now() - Date.parse(draft.lastUpdatedAt);
   return Number.isFinite(ageMs) && ageMs > CART_EXPIRY_MS;
@@ -255,9 +296,7 @@ function homeButtons(hasPreviousOrder: boolean, lang: 'en' | 'te'): InteractiveB
       hasPreviousOrder
         ? { id: 'cmd_reorder', title: 'మళ్ళీ ఆర్డర్' }
         : { id: 'cmd_my_orders', title: 'నా ఆర్డర్లు' },
-      hasPreviousOrder
-        ? { id: 'cmd_my_orders', title: 'నా ఆర్డర్లు' }
-        : { id: 'cmd_owner', title: 'ఓనర్ సహాయం' },
+      { id: 'cmd_owner', title: 'ఓనర్ సహాయం' },
     ];
   }
   return [
@@ -265,51 +304,89 @@ function homeButtons(hasPreviousOrder: boolean, lang: 'en' | 'te'): InteractiveB
     hasPreviousOrder
       ? { id: 'cmd_reorder', title: 'Order Again' }
       : { id: 'cmd_my_orders', title: 'My Orders' },
-    hasPreviousOrder
-      ? { id: 'cmd_my_orders', title: 'My Orders' }
-      : { id: 'cmd_owner', title: 'Talk to Owner' },
+    { id: 'cmd_owner', title: 'Talk to Owner' },
   ];
 }
 
-function qtyButtons(lang: 'en' | 'te'): InteractiveButton[] {
+function myOrdersButtons(hasOrders: boolean, lang: 'en' | 'te'): InteractiveButton[] {
+  if (lang === 'te') {
+    return hasOrders
+      ? [
+          { id: 'cmd_last_bill', title: 'చివరి బిల్ PDF' },
+          { id: 'cmd_reorder', title: 'మళ్ళీ ఆర్డర్' },
+          { id: 'cmd_owner', title: 'ఓనర్ సహాయం' },
+        ]
+      : [
+          { id: 'cmd_catalog', title: 'బియ్యం రేట్లు' },
+          { id: 'cmd_owner', title: 'ఓనర్ సహాయం' },
+        ];
+  }
+  return hasOrders
+    ? [
+        { id: 'cmd_last_bill', title: 'Get Bill PDF' },
+        { id: 'cmd_reorder', title: 'Order Again' },
+        { id: 'cmd_owner', title: 'Talk to Owner' },
+      ]
+    : [
+        { id: 'cmd_catalog', title: 'Rice Rates' },
+        { id: 'cmd_owner', title: 'Talk to Owner' },
+      ];
+}
+
+function ownerDoneButtons(lang: 'en' | 'te'): InteractiveButton[] {
+  if (lang === 'te') {
+    return [
+      { id: 'cmd_catalog', title: 'బియ్యం రేట్లు' },
+      { id: 'cmd_my_orders', title: 'నా ఆర్డర్లు' },
+    ];
+  }
+  return [
+    { id: 'cmd_catalog', title: 'Rice Rates' },
+    { id: 'cmd_my_orders', title: 'My Orders' },
+  ];
+}
+
+function qtyButtons(lang: 'en' | 'te', product?: Product): InteractiveButton[] {
+  const wsQty = product?.wholesaleMinQty && product.wholesaleMinQty <= 6 ? product.wholesaleMinQty : 5;
   if (lang === 'te') {
     return [
       { id: 'qty_1', title: '1 బస్తా' },
       { id: 'qty_2', title: '2 బస్తాలు' },
-      { id: 'qty_5', title: '5 బస్తాలు' },
+      { id: `qty_${wsQty}`, title: `${wsQty} బస్తాలు` },
     ];
   }
   return [
     { id: 'qty_1', title: '1 Bag' },
     { id: 'qty_2', title: '2 Bags' },
-    { id: 'qty_5', title: '5+ Wholesale' },
+    { id: `qty_${wsQty}`, title: `${wsQty} Bags (WS)`.slice(0, 20) },
   ];
 }
 
-function buttonsForDraftStage(draft: ConversationDraft): InteractiveButton[] {
+function buttonsForDraftStage(draft: ConversationDraft, products: Product[] = []): InteractiveButton[] {
   const lang = draft.lang || 'en';
   if (draft.items && draft.items.length > 0) {
-    if (!draft.deliveryArea && !draft.deliveryLat) {
+    if (!draft.deliveryArea && draft.deliveryLat == null) {
       return [
-        { id: 'cmd_change_qty', title: 'Change Qty' },
-        { id: 'cancel_draft', title: 'Cancel' },
+        { id: 'cmd_change_qty', title: lang === 'te' ? 'సంఖ్య మార్చు' : 'Change Qty' },
+        { id: 'cancel_draft', title: lang === 'te' ? 'రద్దు' : 'Cancel' },
       ];
     }
     if (!draft.paymentMethod) {
       return [
         { id: 'pay_upi', title: 'UPI / Online' },
         { id: 'pay_cod', title: 'Cash on Delivery' },
-        { id: 'cancel_draft', title: 'Cancel' },
+        { id: 'cancel_draft', title: lang === 'te' ? 'రద్దు' : 'Cancel' },
       ];
     }
     return [
-      { id: 'confirm_order', title: 'Confirm Order' },
-      { id: 'cmd_change_qty', title: 'Change Qty' },
-      { id: 'cancel_draft', title: 'Cancel' },
+      { id: 'confirm_order', title: lang === 'te' ? 'ఆర్డర్ కన్ఫర్మ్' : 'Confirm Order' },
+      { id: 'cmd_change_qty', title: lang === 'te' ? 'సంఖ్య మార్చు' : 'Change Qty' },
+      { id: 'cancel_draft', title: lang === 'te' ? 'రద్దు' : 'Cancel' },
     ];
   }
   if (draft.pendingProductId) {
-    return qtyButtons(lang);
+    const p = products.find((x) => x.id === draft.pendingProductId);
+    return qtyButtons(lang, p);
   }
   return homeButtons(false, lang);
 }
@@ -320,7 +397,7 @@ function buttonsForGeminiReply(
   draft: ConversationDraft
 ): InteractiveButton[] {
   if (draft.items && draft.items.length > 0) {
-    return buttonsForDraftStage(draft);
+    return buttonsForDraftStage(draft, products);
   }
   const recommended = matchProductInText(replyText, products);
   if (recommended) {
@@ -338,7 +415,9 @@ function getWelcomeBannerUrl(): string {
 }
 
 function isVagueLocation(text: string): boolean {
-  const cleaned = text.toLowerCase().replace(/[^a-z\s]/g, '').trim();
+  const t = text.trim();
+  if (/^(హైదరాబాద్|సికింద్రాబాద్|తెలంగాణ|ఇల్లు|ఇక్కడ)$/.test(t)) return true;
+  const cleaned = t.toLowerCase().replace(/[^a-z\s]/g, '').trim();
   return /^(hyd|hyderabad|hyderbad|sec|secunderabad|telangana|ts|tg|india|home|here|near|shop|delivery|my home|my house)$/.test(
     cleaned
   );
@@ -429,13 +508,45 @@ async function advanceCartReply(params: {
   const block = formatCartBlock(tenant, products, next);
   const prefix = params.prefix ? `${params.prefix}\n\n` : '';
 
-  if (!next.deliveryArea && !next.deliveryLat) {
+  const lang = next.lang || 'en';
+  if (!next.deliveryArea && next.deliveryLat == null) {
     next.stage = 'awaiting_area';
     await repo.setDraft(tenant.id, phone, stampDraft(next));
+    // Option 2 Express Repeat Checkout: reuse real saved pin for repeat customers!
+    const allOrders = await repo.listOrders(tenant.id);
+    const savedOrder = allOrders.find(
+      (o) =>
+        samePhoneDigits(o.customerPhone, phone) &&
+        o.deliveryLat != null &&
+        o.deliveryLng != null &&
+        isMeaningfulAreaLabel(o.deliveryArea)
+    );
+    if (savedOrder) {
+      const savedLabel = savedOrder.deliveryArea!;
+      const reply = await sendAndStoreReply({
+        tenant,
+        toPhone: phone,
+        content:
+          lang === 'te'
+            ? `${prefix}${block}\n\nగత చిరునామా *${savedLabel}* కు డెలివరీ చేయాలా?`
+            : `${prefix}${block}\n\nDeliver to your saved address?\n📍 *${savedLabel}*`,
+        buttons: [
+          { id: 'use_saved_area', title: lang === 'te' ? 'అదే చిరునామా' : 'Use Saved Address' },
+          { id: 'new_area', title: lang === 'te' ? 'కొత్త లొకేషన్' : 'New Location' },
+          { id: 'cancel_draft', title: lang === 'te' ? 'రద్దు' : 'Cancel' },
+        ],
+        engine: params.engine,
+        sourceChannel,
+      });
+      return { reply, draft: next };
+    }
     const reply = await sendAndStoreReply({
       tenant,
       toPhone: phone,
-      content: `${prefix}${block}\n\nTap *Send location* below to drop your exact GPS pin (opens Google Maps for our driver) — or type your full area & landmark.`,
+      content:
+        lang === 'te'
+          ? `${prefix}${block}\n\nడెలివరీ కోసం కింది *Send location* బటన్ నొక్కండి — లేదా మీ ఏరియా & ల్యాండ్‌మార్క్ టైప్ చేయండి.`
+          : `${prefix}${block}\n\nShare your delivery location below — or type your area & landmark.`,
       requestLocation: true,
       engine: params.engine,
       sourceChannel,
@@ -449,8 +560,11 @@ async function advanceCartReply(params: {
     const reply = await sendAndStoreReply({
       tenant,
       toPhone: phone,
-      content: `${prefix}${block}\n\nChoose payment method:`,
-      buttons: buttonsForDraftStage(next),
+      content:
+        lang === 'te'
+          ? `${prefix}${block}\n\nచెల్లింపు విధానాన్ని ఎంచుకోండి (UPI లేదా Cash on Delivery):`
+          : `${prefix}${block}\n\nChoose payment method (UPI or Cash on Delivery):`,
+      buttons: buttonsForDraftStage(next, products),
       engine: params.engine,
       sourceChannel,
     });
@@ -463,9 +577,19 @@ async function advanceCartReply(params: {
   const reply = await sendAndStoreReply({
     tenant,
     toPhone: phone,
-    content: `${prefix}${block}\n\nConfirm to send this order for owner approval?`,
-    footer: 'PDF Bill + UPI QR after approval',
-    buttons: buttonsForDraftStage(next),
+    content:
+      lang === 'te'
+        ? `${prefix}${block}\n\nఈ ఆర్డర్‌ను కన్ఫర్మ్ చేయాలా?`
+        : `${prefix}${block}\n\nConfirm to place this order?`,
+    footer:
+      next.paymentMethod === 'upi'
+        ? lang === 'te'
+          ? 'అప్రూవల్ తర్వాత PDF బిల్ & UPI QR వస్తుంది'
+          : 'PDF bill & UPI QR sent after approval'
+        : lang === 'te'
+          ? 'అప్రూవల్ తర్వాత PDF బిల్ వస్తుంది'
+          : 'PDF bill sent after approval',
+    buttons: buttonsForDraftStage(next, products),
     engine: params.engine,
     sourceChannel,
   });
@@ -564,7 +688,7 @@ async function handleOwnerMessage(
 
   if (lower.includes('stock')) {
     const product = matchProductInText(text, products);
-    const numMatch = text.replace(/\b(10|25|50)\s*kg\b/gi, '').match(/\b(\d{1,4})\b/);
+    const numMatch = text.replace(/\b(10|25|50)\s*kgs?\b/gi, '').match(/\b(\d{1,4})\b/);
     if (product && numMatch && !lower.includes('low')) {
       const newStock = Number(numMatch[1]);
       await repo.updateProduct(tenant.id, product.id, { stockQty: newStock });
@@ -695,9 +819,13 @@ async function runOpenRouterCustomerFallback(
 
   const systemPrompt = [
     `You are the WhatsApp sales assistant for ${tenant.name} in ${tenant.city}.`,
-    `Reply warmly and concisely (under 4 short lines) in Telugu/Tenglish or English matching the customer.`,
-    `Never show internal IDs like prod_sm25. Free delivery on ${tenant.freeDeliveryMinBags}+ bags.`,
-    `Current cart draft: ${JSON.stringify({ items: draft.items || [], area: draft.deliveryArea || null, payment: draft.paymentMethod || null })}.`,
+    `Reply warmly and concisely (under 4 short lines) in ${draft.lang === 'te' ? 'natural Telugu/Tenglish' : 'English or Telugu matching the customer'}.`,
+    `STRICT: We accept ONLY UPI (PhonePe/GPay/Paytm) or Cash on Delivery (COD). We do NOT accept Card, Credit Card, Debit Card, or Wallet.`,
+    `Never show internal IDs like prod_sm25. Never say "Reply Help" without being truthful.`,
+    `For health/diet questions (e.g. sugar/diabetes), suggest Single Polish Brown Rice with real price and add a short note to follow doctor's advice.`,
+    `For off-topic chat (jokes, cricket, politics, coding), politely redirect to rice rates & orders in 1 line.`,
+    `Use WhatsApp *single asterisks* for bold (never **double**). Free delivery on ${tenant.freeDeliveryMinBags}+ bags.`,
+    `Current cart: ${JSON.stringify({ items: draft.items || [], area: draft.deliveryArea || null, payment: draft.paymentMethod || null })}.`,
     `Live rice catalog:\n${catalogSummary}`,
   ].join('\n');
 
@@ -729,7 +857,7 @@ async function runOpenRouterCustomerFallback(
     };
     const reply = data.choices?.[0]?.message?.content?.trim();
     if (!reply) return null;
-    return reply.replace(/\bprod_[a-z0-9_]+\b/gi, '').trim();
+    return sanitizeWhatsAppMarkdown(reply);
   } catch (err) {
     console.warn('[KaryaFlow] OpenRouter fallback error:', err instanceof Error ? err.message : err);
     return null;
@@ -773,15 +901,18 @@ async function runGeminiCustomerAgent(
 STRICT RULES:
 1. NEVER mention internal IDs like "prod_sm25", "SKU", "draft", or JSON. Use real rice names only.
 2. Keep replies SHORT & crisp (2–4 short lines max, friendly natural Telugu/Tenglish/Hindi/English mirroring the customer).
-3. REMEMBER the conversation history and current cart below — never ask for something the customer already told you!
-4. Free delivery at ${tenant.freeDeliveryMinBags}+ bags (default ₹${tenant.defaultDeliveryFee} fee below).
-5. Always guide to the single next missing step (variety → qty → area → payment mode → confirm).
-6. For health/diet questions (e.g., sugar/diabetes, weight loss, elders), recommend the best matching rice from our catalog (usually Single Polish Brown Rice for lower GI) WITH its exact live retail & wholesale price, and add a short friendly note to follow doctor's advice.
-7. Stay STRICTLY on rice mill business topics (varieties, prices, stock, orders, delivery, payments). For unrelated off-topic chat (jokes, cricket, coding, politics), politely reply in 1 line that you only help with ${tenant.name} orders and rates.
+3. PAYMENT RULE: We accept ONLY **UPI** (PhonePe / GPay / Paytm) or **Cash on Delivery (COD)**. NEVER mention Card, Credit Card, Debit Card, EMI, or Wallet — we do NOT accept them!
+4. Formatting: Use WhatsApp *single asterisks* for bold, never **double**. Format Indian phone numbers cleanly.
+5. REMEMBER the conversation history and current cart below — never ask for something the customer already told you!
+6. Free delivery at ${tenant.freeDeliveryMinBags}+ bags (₹${tenant.defaultDeliveryFee} fee below).
+7. Always guide to the single next missing step (variety → qty → area → payment → confirm).
+8. For health/diet questions (e.g., sugar/diabetes, weight loss, elders), recommend the best matching rice from our catalog (usually Single Polish Brown Rice for lower GI) WITH its exact live retail & wholesale price, and add a short friendly note to follow doctor's advice.
+9. For order status / delivery questions, call the \`get_my_orders\` tool FIRST so you always give accurate live status and driver details.
+10. Stay STRICTLY on rice mill business topics (varieties, prices, stock, orders, delivery, payments). For unrelated off-topic chat (jokes, cricket, coding, politics), politely reply in 1 line that you only help with ${tenant.name} orders and rates.
 
 Catalog:
 ${products
-  .filter((p) => p.isActive)
+  .filter((p) => p.isActive && p.stockQty > 0)
   .map(
     (p) =>
       `- ${p.name} (${p.unitLabel}) [internal_id=${p.id}]: Retail ₹${p.retailPrice}, Wholesale(${p.wholesaleMinQty}+) ₹${p.wholesalePrice}, Stock ${p.stockQty}`
@@ -792,6 +923,27 @@ Current cart state: ${JSON.stringify(latestDraft)}
 Recent chat history:
 ${recentTranscript || '(start of conversation)'}`,
       tools: {
+        get_my_orders: tool({
+          description: 'Fetch this customer’s real recent orders, status, payment status, and driver contact',
+          inputSchema: z.object({}),
+          execute: async () => {
+            const allOrders = await repo.listOrders(tenant.id);
+            const mine = allOrders
+              .filter((o) => samePhoneDigits(o.customerPhone, customerPhone))
+              .slice(0, 3);
+            return mine.map((o) => ({
+              orderNumber: o.orderNumber,
+              status: o.status,
+              paymentMethod: o.paymentMethod === 'upi' ? 'UPI' : 'Cash on Delivery',
+              paymentStatus: o.paymentStatus,
+              totalAmount: o.totalAmount,
+              deliveryArea: o.deliveryArea,
+              items: o.items.map((i) => `${i.qty}× ${cleanProductDisplayName(i.productName, i.unitLabel)}`),
+              driverName: o.status === 'out_for_delivery' ? cleanDriverLabel(tenant.driverName) : null,
+              driverPhone: o.status === 'out_for_delivery' ? formatIndianPhone(tenant.driverPhone) : null,
+            }));
+          },
+        }),
         save_order_draft: tool({
           description: 'Save/update cart items, deliveryArea, or paymentMethod (use internal_id internally only)',
           inputSchema: z.object({
@@ -803,30 +955,44 @@ ${recentTranscript || '(start of conversation)'}`,
           }),
           execute: async (args) => {
             const cur = await repo.getDraft(tenant.id, customerPhone);
-            latestDraft = {
+            const validItems = args.items
+              ?.map((it) => {
+                const prod = products.find((p) => p.id === it.productId && p.isActive && p.stockQty > 0);
+                if (!prod) return null;
+                return { productId: prod.id, qty: Math.min(it.qty, prod.stockQty) };
+              })
+              .filter((x): x is { productId: string; qty: number } => x !== null);
+            latestDraft = stampDraft({
               ...cur,
-              ...(args.items ? { items: args.items } : {}),
+              ...(validItems && validItems.length > 0 ? { items: validItems } : {}),
               ...(args.deliveryArea ? { deliveryArea: args.deliveryArea } : {}),
               ...(args.paymentMethod ? { paymentMethod: args.paymentMethod } : {}),
-              awaitingConfirmation: true,
-            };
+              awaitingConfirmation: Boolean(
+                (validItems?.length || cur.items?.length) &&
+                  (args.deliveryArea || cur.deliveryArea) &&
+                  (args.paymentMethod || cur.paymentMethod)
+              ),
+            });
             await repo.setDraft(tenant.id, customerPhone, latestDraft);
             return calculateQuote(tenant, products, latestDraft.items || []);
           },
         }),
         submit_order: tool({
-          description: 'Submit the confirmed order for owner approval',
+          description: 'Submit the confirmed order for owner approval ONLY when items, deliveryArea, paymentMethod are all set and user explicitly confirmed',
           inputSchema: z.object({
             paymentMethod: z.enum(['upi', 'cod']).optional(),
           }),
           execute: async ({ paymentMethod }) => {
             const cur = await repo.getDraft(tenant.id, customerPhone);
             if (!cur.items || cur.items.length === 0) return { error: 'Cart is empty' };
+            if (!cur.deliveryArea && cur.deliveryLat == null) return { error: 'Delivery location missing' };
+            const chosenPay = cur.paymentMethod || paymentMethod;
+            if (!chosenPay) return { error: 'Payment method (UPI or COD) missing' };
             const res = await submitOrderAndAlertOwner({
               tenant,
               customer,
               items: cur.items,
-              paymentMethod: cur.paymentMethod || paymentMethod || 'upi',
+              paymentMethod: chosenPay,
               deliveryArea: cur.deliveryArea,
               deliveryAddress: cur.deliveryAddress,
               deliveryLat: cur.deliveryLat,
@@ -835,8 +1001,8 @@ ${recentTranscript || '(start of conversation)'}`,
             });
             createdOrder = res.order;
             ownerAlerts.push(res.ownerAlert);
-            latestDraft = {};
-            await repo.setDraft(tenant.id, customerPhone, {});
+            latestDraft = cur.lang ? { lang: cur.lang } : {};
+            await repo.setDraft(tenant.id, customerPhone, latestDraft);
             return { orderNumber: res.order.orderNumber, totalAmount: res.order.totalAmount };
           },
         }),
@@ -848,7 +1014,10 @@ ${recentTranscript || '(start of conversation)'}`,
       : text;
 
     const result = await agent.generate({ prompt: promptText });
-    const cleaned = result.text.replace(/\bprod_[a-z0-9_]+\b/gi, 'rice').trim();
+    const cleaned = sanitizeWhatsAppMarkdown(result.text || '');
+    if (!cleaned && !createdOrder) {
+      return null;
+    }
     return { replyText: cleaned, order: createdOrder, ownerAlerts, draft: latestDraft };
   } catch (err) {
     console.warn('[KaryaFlow] Gemini fallback:', err instanceof Error ? err.message : err);
@@ -1015,35 +1184,59 @@ export async function processInboundMessage(
     await repo.setDraft(tenant.id, customer.phone, draft);
   }
 
-  // ── 0. Handle stickers / images politely ──────────────────────────────────
-  if (rawText === '[sticker]' || rawText === '[image]') {
+  // ── 0. Handle stickers / images / media politely ──────────────────────────
+  if (rawText === '[sticker]' || rawText === '[image]' || rawText === '[video]' || rawText === '[document]' || rawText === '[contact]') {
     const reply = await sendAndStoreReply({
       tenant,
       toPhone: customer.phone,
-      content: 'Thanks! Tap a button below or type the rice variety & bag count (e.g. *2 bags Sona Masoori 25kg*).',
-      buttons: buttonsForDraftStage(draft),
+      content: isTelugu(draft)
+        ? 'ధన్యవాదాలు! ఆర్డర్ కోసం కింది బటన్ నొక్కండి లేదా బియ్యం పేరు & బస్తాల సంఖ్య టైప్ చేయండి (ఉదా: *2 bags Sona Masoori 25kg*).'
+        : 'Thanks! Tap a button below or type the rice variety & bag count (e.g. *2 bags Sona Masoori 25kg*).',
+      buttons: buttonsForDraftStage(draft, products),
       engine: 'system',
       sourceChannel: input.sourceChannel,
     });
     return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
   }
 
-  // ── 1. Location pin drop ──────────────────────────────────────────────────
+  // Handle failed voice note transcription gracefully
+  if (input.messageType === 'voice' && !resolvedVoiceTranscript && (!rawText || /^voice note/i.test(rawText))) {
+    const reply = await sendAndStoreReply({
+      tenant,
+      toPhone: customer.phone,
+      content: isTelugu(draft)
+        ? 'వాయిస్ నోట్ స్పష్టంగా వినపడలేదు 🙏 దయచేసి మళ్ళీ పంపండి లేదా టైప్ చేయండి.'
+        : 'Sorry, I could not hear that voice note clearly 🙏 Please send it again or type your order.',
+      buttons: buttonsForDraftStage(draft, products),
+      engine: 'system',
+      sourceChannel: input.sourceChannel,
+    });
+    return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
+  }
+
+  // ── 1. Location pin drop (with free OpenStreetMap reverse geocoding!) ────
   if (input.messageType === 'location' && input.location) {
-    draft = {
+    let resolvedLabel = input.location.label || '';
+    if (!isMeaningfulAreaLabel(resolvedLabel)) {
+      const geocoded = await reverseGeocodeArea(input.location.lat, input.location.lng);
+      resolvedLabel = geocoded || `Pin (${input.location.lat.toFixed(4)}, ${input.location.lng.toFixed(4)})`;
+    }
+    draft = stampDraft({
       ...draft,
-      deliveryArea: input.location.label || draft.deliveryArea || 'Hyderabad',
-      deliveryAddress: input.location.label || 'Shared WhatsApp pin',
+      deliveryArea: resolvedLabel,
+      deliveryAddress: resolvedLabel,
       deliveryLat: input.location.lat,
       deliveryLng: input.location.lng,
-    };
+    });
     if (draft.items && draft.items.length > 0) {
       const { reply } = await advanceCartReply({
         tenant,
         products,
         phone: customer.phone,
         draft,
-        prefix: `📍 Pin saved: *${draft.deliveryArea}*`,
+        prefix: isTelugu(draft)
+          ? `📍 లొకేషన్ సేవ్ అయింది: *${escapeWaText(resolvedLabel)}*`
+          : `📍 Delivery location saved: *${escapeWaText(resolvedLabel)}*`,
         engine: 'local-engine',
         sourceChannel: input.sourceChannel,
       });
@@ -1053,7 +1246,9 @@ export async function processInboundMessage(
     const reply = await sendAndStoreReply({
       tenant,
       toPhone: customer.phone,
-      content: `📍 Delivery location saved: *${draft.deliveryArea}*.\n\nTap *Rice Rates* below to pick your bags!`,
+      content: isTelugu(draft)
+        ? `📍 డెలివరీ లొకేషన్ సేవ్ అయింది: *${escapeWaText(resolvedLabel)}*.\n\nకింది *బియ్యం రేట్లు* నొక్కి ఆర్డర్ ప్రారంభించండి!`
+        : `📍 Delivery location saved: *${escapeWaText(resolvedLabel)}*.\n\nTap *Rice Rates* below to pick your bags!`,
       buttons: homeButtons(false, draft.lang || 'en'),
       engine: 'local-engine',
       sourceChannel: input.sourceChannel,
@@ -1063,13 +1258,34 @@ export async function processInboundMessage(
 
   // ── 2. Interactive button & list-menu handlers (instant, zero ambiguity!) ─
   if (input.buttonId === 'cancel_draft' || /^(cancel|reset|stop|vaddu)\b/i.test(lower)) {
-    await repo.setDraft(tenant.id, customer.phone, {});
+    const preservedLang = draft.lang;
+    await repo.setDraft(tenant.id, customer.phone, preservedLang ? { lang: preservedLang } : {});
     const allOrders = await repo.listOrders(tenant.id);
-    const hasPrev = allOrders.some((o) => o.customerPhone === customer.phone);
+    const hasPrev = allOrders.some((o) => samePhoneDigits(o.customerPhone, customer.phone));
     const reply = await sendAndStoreReply({
       tenant,
       toPhone: customer.phone,
-      content: 'Order cleared. Tap *Rice Rates* anytime to start a fresh order!',
+      content:
+        preservedLang === 'te'
+          ? 'ఆర్డర్ రద్దు చేయబడింది. కొత్త ఆర్డర్ కోసం *బియ్యం రేట్లు* నొక్కండి!'
+          : 'Order cleared. Tap *Rice Rates* anytime to start a fresh order!',
+      buttons: homeButtons(hasPrev, preservedLang || 'en'),
+      engine: 'local-engine',
+      sourceChannel: input.sourceChannel,
+    });
+    return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
+  }
+
+  // Explicit Help handler (never a dead end!)
+  if (/^\s*(help|sahayam|support|సహాయం)\s*[?!.]*\s*$/i.test(lower)) {
+    const allOrders = await repo.listOrders(tenant.id);
+    const hasPrev = allOrders.some((o) => samePhoneDigits(o.customerPhone, customer.phone));
+    const reply = await sendAndStoreReply({
+      tenant,
+      toPhone: customer.phone,
+      content: isTelugu(draft)
+        ? `🌾 *${tenant.name} — సహాయం*\n• *బియ్యం రేట్లు* — ధరలు & స్టాక్ చూడటానికి\n• *నా ఆర్డర్లు* — ఆర్డర్ స్థితి & బిల్ PDF\n• *ఓనర్ సహాయం* — నేరుగా మాట్లాడటానికి\n• English కోసం *"English"* అని టైప్ చేయండి.`
+        : `🌾 *${tenant.name} — Quick Help*\n• *Rice Rates* — live photos, prices & stock\n• *My Orders* — delivery status, driver phone & bill PDF\n• *Talk to Owner* — callback or custom bulk orders\n• Voice notes in Telugu, Hindi & English work too!\n• Type *"Telugu"* anytime for తెలుగు.`,
       buttons: homeButtons(hasPrev, draft.lang || 'en'),
       engine: 'local-engine',
       sourceChannel: input.sourceChannel,
@@ -1094,26 +1310,29 @@ export async function processInboundMessage(
     return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
   }
 
-  if (input.buttonId === 'lang_te' || input.buttonId === 'lang_en' || /^\s*(telugu|తెలుగు)\s*$/i.test(lower)) {
+  if (
+    input.buttonId === 'lang_te' ||
+    input.buttonId === 'lang_en' ||
+    /^\s*(telugu|తెలుగు|english|ఇంగ్లీష్)\s*$/i.test(lower)
+  ) {
     const nextLang: 'en' | 'te' =
-      input.buttonId === 'lang_en' ? 'en' : 'te';
-    draft = { ...draft, lang: nextLang };
+      input.buttonId === 'lang_en' || /^\s*(english|ఇంగ్లీష్)\s*$/i.test(lower) ? 'en' : 'te';
+    draft = stampDraft({ ...draft, lang: nextLang });
     await repo.setDraft(tenant.id, customer.phone, draft);
     const allOrders = await repo.listOrders(tenant.id);
-    const hasPrev = allOrders.some((o) => o.customerPhone === customer.phone);
+    const hasPrev = allOrders.some((o) => samePhoneDigits(o.customerPhone, customer.phone));
     const reply = await sendAndStoreReply({
       tenant,
       toPhone: customer.phone,
       headerImageUrl: getWelcomeBannerUrl(),
-      header: tenant.name,
       content:
         nextLang === 'te'
-          ? `నమస్కారం! 🙏 *${tenant.name}*\nతాజాగా మిల్లింగ్ చేసిన బియ్యం ${tenant.city} అంతటా డెలివరీ.\n\n*${tenant.freeDeliveryMinBags}+ బస్తాలకు ఫ్రీ డెలివరీ!* కింది బటన్ నొక్కండి:`
-          : `Language switched to *English*! 🌾\nFresh milled rice delivered across ${tenant.city}.\n\nTap below to browse rates or reorder:`,
+          ? `నమస్కారం! 🙏 *${tenant.name}*\nతాజాగా మిల్లింగ్ చేసిన బియ్యం ${tenant.city} అంతటా డెలివరీ.\n\n*${tenant.freeDeliveryMinBags}+ బస్తాలకు ఫ్రీ డెలివరీ!*`
+          : `Language set to *English*! 🌾\nFresh milled rice delivered across ${tenant.city}.\n\nFree delivery on *${tenant.freeDeliveryMinBags}+ bags*.`,
       footer:
         nextLang === 'te'
-          ? `${tenant.freeDeliveryMinBags}+ బస్తాలకు ఫ్రీ డెలివరీ`
-          : `Free delivery on ${tenant.freeDeliveryMinBags}+ bags`,
+          ? `English కోసం "English" · సహాయానికి "Help"`
+          : `Reply "Telugu" for తెలుగు · "Help" anytime`,
       buttons: welcomeButtons(hasPrev, nextLang),
       engine: 'local-engine',
       sourceChannel: input.sourceChannel,
@@ -1121,31 +1340,163 @@ export async function processInboundMessage(
     return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
   }
 
-  if (input.buttonId === 'cmd_reorder') {
+  // Option 2 Express Repeat Checkout: Use Saved Address / New Location
+  if (input.buttonId === 'use_saved_area') {
     const allOrders = await repo.listOrders(tenant.id);
-    const lastOrder = allOrders.find((o) => o.customerPhone === customer.phone);
-    if (lastOrder && lastOrder.items.length > 0) {
-      draft = {
+    const savedOrder = allOrders.find(
+      (o) =>
+        samePhoneDigits(o.customerPhone, customer.phone) &&
+        o.deliveryLat != null &&
+        o.deliveryLng != null &&
+        isMeaningfulAreaLabel(o.deliveryArea)
+    );
+    if (savedOrder) {
+      draft = stampDraft({
         ...draft,
-        items: lastOrder.items.map((i) => ({ productId: i.productId, qty: i.qty })),
-        deliveryArea: lastOrder.deliveryArea || draft.deliveryArea,
-        deliveryLat: lastOrder.deliveryLat ?? draft.deliveryLat,
-        deliveryLng: lastOrder.deliveryLng ?? draft.deliveryLng,
-        paymentMethod: lastOrder.paymentMethod,
-      };
+        deliveryArea: savedOrder.deliveryArea!,
+        deliveryAddress: savedOrder.deliveryAddress || savedOrder.deliveryArea!,
+        deliveryLat: savedOrder.deliveryLat!,
+        deliveryLng: savedOrder.deliveryLng!,
+      });
       const { reply } = await advanceCartReply({
         tenant,
         products,
         phone: customer.phone,
         draft,
         prefix: isTelugu(draft)
-          ? `🔁 గత ఆర్డర్ *#${lastOrder.orderNumber}* లోడ్ చేసాము!`
-          : `🔁 Reloaded your last order *#${lastOrder.orderNumber}*!`,
+          ? `📍 సేవ్ చేసిన చిరునామా ఉపయోగించబడింది: *${savedOrder.deliveryArea}*`
+          : `📍 Using saved address: *${savedOrder.deliveryArea}*`,
         engine: 'local-engine',
         sourceChannel: input.sourceChannel,
       });
       return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
     }
+  }
+
+  if (input.buttonId === 'new_area') {
+    draft = stampDraft({
+      ...draft,
+      deliveryArea: undefined,
+      deliveryAddress: undefined,
+      deliveryLat: undefined,
+      deliveryLng: undefined,
+      stage: 'awaiting_area',
+    });
+    await repo.setDraft(tenant.id, customer.phone, draft);
+    const reply = await sendAndStoreReply({
+      tenant,
+      toPhone: customer.phone,
+      content: isTelugu(draft)
+        ? 'కొత్త డెలివరీ లొకేషన్ షేర్ చేయండి — లేదా మీ ఏరియా & ల్యాండ్‌మార్క్ టైప్ చేయండి.'
+        : 'Share your new delivery location below — or type your area & landmark.',
+      requestLocation: true,
+      engine: 'local-engine',
+      sourceChannel: input.sourceChannel,
+    });
+    return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
+  }
+
+  // Re-send latest approved PDF Bill (and UPI QR if unpaid UPI)
+  if (
+    input.buttonId === 'cmd_last_bill' ||
+    /^\s*(bill|invoice|pdf|receipt|get bill|my bill|బిల్|రసీదు)\s*[?!.]*\s*$/i.test(lower)
+  ) {
+    const allOrders = await repo.listOrders(tenant.id);
+    const billOrder = allOrders.find(
+      (o) => samePhoneDigits(o.customerPhone, customer.phone) && o.status !== 'awaiting_approval' && o.status !== 'rejected'
+    );
+    if (!billOrder) {
+      const reply = await sendAndStoreReply({
+        tenant,
+        toPhone: customer.phone,
+        content: isTelugu(draft)
+          ? 'ఇంకా అప్రూవ్ అయిన బిల్ లేదు. ఆర్డర్ అప్రూవ్ అయ్యాక ఇక్కడ PDF బిల్ వస్తుంది.'
+          : 'No approved bill available yet. Your PDF bill will appear here once an order is approved.',
+        buttons: homeButtons(false, draft.lang || 'en'),
+        engine: 'local-engine',
+        sourceChannel: input.sourceChannel,
+      });
+      return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
+    }
+    const viewToken = signOrderToken(billOrder.id, tenant.id, 'view');
+    const invoiceUrl = `/api/orders/${billOrder.id}/invoice?tenantId=${encodeURIComponent(tenant.id)}&token=${viewToken}`;
+    const qrImageUrl = `/api/orders/${billOrder.id}/qr.png?tenantId=${encodeURIComponent(tenant.id)}&token=${viewToken}`;
+    const billCaption = `📄 *Bill #${billOrder.orderNumber}* — ₹${billOrder.totalAmount.toLocaleString('en-IN')} (${billOrder.paymentMethod === 'upi' ? 'UPI' : 'Cash on Delivery'}, ${billOrder.paymentStatus === 'paid' ? 'Paid' : 'Unpaid'})`;
+    const saved = await repo.addMessage(tenant.id, {
+      phone: customer.phone,
+      role: 'agent',
+      direction: 'outbound',
+      content: billCaption,
+      messageType: 'document',
+      meta: {
+        engine: 'system',
+        orderId: billOrder.id,
+        orderNumber: billOrder.orderNumber,
+        invoiceUrl,
+        invoiceFilename: `${billOrder.orderNumber}-bill.pdf`,
+        ...(billOrder.paymentMethod === 'upi' && billOrder.paymentStatus === 'unpaid' ? { qrImageUrl } : {}),
+      },
+    });
+    if (input.sourceChannel === 'whatsapp') {
+      await sendWhatsAppCloudMessage({
+        to: customer.phone,
+        body: billCaption,
+        documentUrl: `${appConfig.appUrl}${invoiceUrl}`,
+        documentFilename: `${billOrder.orderNumber}-bill.pdf`,
+      });
+      if (billOrder.paymentMethod === 'upi' && billOrder.paymentStatus === 'unpaid') {
+        await sendWhatsAppCloudMessage({
+          to: customer.phone,
+          imageUrl: `${appConfig.appUrl}${qrImageUrl}`,
+          body: `Scan to pay *₹${billOrder.totalAmount.toLocaleString('en-IN')}* for *#${billOrder.orderNumber}*\nUPI: ${tenant.upiId}`,
+        });
+      }
+    }
+    return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [saved], ownerAlerts: [], driverAlerts: [] };
+  }
+
+  if (input.buttonId === 'cmd_reorder') {
+    const allOrders = await repo.listOrders(tenant.id);
+    const lastOrder = allOrders.find((o) => samePhoneDigits(o.customerPhone, customer.phone));
+    if (lastOrder && lastOrder.items.length > 0) {
+      const validItems = lastOrder.items
+        .filter((i) => products.some((p) => p.id === i.productId && p.isActive && p.stockQty > 0))
+        .map((i) => ({ productId: i.productId, qty: i.qty }));
+      if (validItems.length > 0) {
+        const hasRealPin = isMeaningfulAreaLabel(lastOrder.deliveryArea);
+        draft = stampDraft({
+          ...draft,
+          items: validItems,
+          deliveryArea: hasRealPin ? lastOrder.deliveryArea! : undefined,
+          deliveryLat: hasRealPin ? lastOrder.deliveryLat ?? undefined : undefined,
+          deliveryLng: hasRealPin ? lastOrder.deliveryLng ?? undefined : undefined,
+          paymentMethod: lastOrder.paymentMethod,
+        });
+        const { reply } = await advanceCartReply({
+          tenant,
+          products,
+          phone: customer.phone,
+          draft,
+          prefix: isTelugu(draft)
+            ? `🔁 గత ఆర్డర్ *#${lastOrder.orderNumber}* లోడ్ చేసాము!`
+            : `🔁 Reloaded your last order *#${lastOrder.orderNumber}*!`,
+          engine: 'local-engine',
+          sourceChannel: input.sourceChannel,
+        });
+        return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
+      }
+    }
+    const reply = await sendAndStoreReply({
+      tenant,
+      toPhone: customer.phone,
+      content: isTelugu(draft)
+        ? 'ఇంకా గత ఆర్డర్లు లేవు. *బియ్యం రేట్లు* నొక్కి ఆర్డర్ చేయండి!'
+        : 'No previous in-stock order found. Tap *Rice Rates* to place a fresh order!',
+      buttons: homeButtons(false, draft.lang || 'en'),
+      engine: 'local-engine',
+      sourceChannel: input.sourceChannel,
+    });
+    return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
   }
 
   if (input.buttonId === 'cmd_catalog') {
@@ -1157,7 +1508,7 @@ export async function processInboundMessage(
       direction: 'outbound',
       content: `🌾 *${tenant.name} — Today's Live Rice Rates*\nFree delivery on *${tenant.freeDeliveryMinBags}+ bags* in ${tenant.city}.`,
       messageType: 'interactive',
-      meta: { engine: 'system', imageUrl: posterPath, header: `${tenant.name} Rate Card` },
+      meta: { engine: 'system', imageUrl: posterPath },
     });
     if (input.sourceChannel === 'whatsapp') {
       await sendWhatsAppCloudMessage({
@@ -1181,14 +1532,20 @@ export async function processInboundMessage(
     return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [posterMsg, reply], ownerAlerts: [], driverAlerts: [] };
   }
 
-  // Human handover ("Talk to Owner" button or call/complaint/discount request)
+  // Human handover ("Talk to Owner" button or callback/complaint/discount request)
+  // NEVER show "Talk to Owner" button inside the confirmation reply!
   if (
     input.buttonId === 'cmd_owner' ||
-    /(talk to owner|call me|owner phone|owner number|complaint|issue|manager|speak to|మాట్లాడాలి|కాల్ చేయండి)/i.test(
+    /(talk to owner|call me|owner phone|owner number|complaint|manager|speak to|discount|human|agent|support|refund|damaged|wrong item|missing bag|మాట్లాడాలి|కాల్ చేయండి)/i.test(
       lower
     )
   ) {
-    const ownerNotice = `📞 *Customer callback requested*\n${customer.name} (${customer.phone})${rawText && input.buttonId !== 'cmd_owner' ? `\nMessage: "${rawText.slice(0, 120)}"` : ''}`;
+    const allOrders = await repo.listOrders(tenant.id);
+    const lastOrder = allOrders.find((o) => samePhoneDigits(o.customerPhone, customer.phone));
+    const contextLine = lastOrder
+      ? `\nLast Order: #${lastOrder.orderNumber} (${lastOrder.status.replace(/_/g, ' ')}, ₹${lastOrder.totalAmount.toLocaleString('en-IN')})`
+      : '';
+    const ownerNotice = `📞 *Customer callback requested*\n${customer.name} (${formatIndianPhone(customer.phone)})${contextLine}${rawText && input.buttonId !== 'cmd_owner' ? `\nMessage: "${rawText.slice(0, 120)}"` : ''}`;
     const ownerAlert = await repo.addMessage(tenant.id, {
       phone: tenant.ownerPhone,
       role: 'agent',
@@ -1200,46 +1557,58 @@ export async function processInboundMessage(
     if (input.sourceChannel === 'whatsapp') {
       await sendWhatsAppCloudMessage({ to: tenant.ownerPhone, body: ownerNotice });
     }
+    const formattedOwner = formatIndianPhone(tenant.ownerPhone);
     const reply = await sendAndStoreReply({
       tenant,
       toPhone: customer.phone,
       content: isTelugu(draft)
-        ? `🙏 ${tenant.ownerName} గారికి తెలియజేశాము — త్వరలో కాల్ చేస్తారు.\nనేరుగా కాల్ చేయాలంటే: *${tenant.ownerPhone}*`
-        : `🙏 Notified *${tenant.ownerName}* — they'll reach out shortly.\nOr call directly: *${tenant.ownerPhone}*`,
-      buttons: homeButtons(false, draft.lang || 'en'),
+        ? `🙏 *${tenant.ownerName}* గారికి తెలియజేశాము — త్వరలో కాల్ చేస్తారు.\nనేరుగా కాల్ చేయాలంటే: *${formattedOwner}*`
+        : `🙏 Notified *${tenant.ownerName}* — they'll reach out shortly.\nOr call directly: *${formattedOwner}*`,
+      buttons: ownerDoneButtons(draft.lang || 'en'),
       engine: 'local-engine',
       sourceChannel: input.sourceChannel,
     });
     return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [ownerAlert], driverAlerts: [] };
   }
 
-  // Order status check ("My Orders" button OR "na order ekkada?" / "where is my order?")
+  // Order status check — NEVER show "My Orders" button inside "My Orders"!
   if (
     input.buttonId === 'cmd_my_orders' ||
-    /(where is my order|my order status|order ekkada|delivery eppudu|track order|track my|ఎక్కడ|ఆర్డర్ స్టేటస్)/i.test(
+    /(my orders|order status|where is my|order ekkada|delivery eppudu|track order|track my|ఎక్కడ|ఆర్డర్ స్టేటస్|నా ఆర్డర్లు)/i.test(
       lower
     )
   ) {
     const allOrders = await repo.listOrders(tenant.id);
-    const mine = allOrders.filter((o) => o.customerPhone === customer.phone).slice(0, 3);
+    const mine = allOrders.filter((o) => samePhoneDigits(o.customerPhone, customer.phone)).slice(0, 3);
+    const statusLabel = (st: string) =>
+      st
+        .replace(/_/g, ' ')
+        .replace(/\b\w/g, (ch) => ch.toUpperCase());
     const content =
       mine.length > 0
         ? `📦 *Your Recent Orders*\n\n` +
           mine
             .map((o) => {
+              const itemsShort = o.items
+                .map((i) => `${i.qty}× ${cleanProductDisplayName(i.productName, i.unitLabel)}`)
+                .join(', ');
+              const payLabel = `${o.paymentMethod === 'upi' ? 'UPI' : 'COD'} · ${o.paymentStatus === 'paid' ? 'Paid' : 'Unpaid'}`;
               const driverLine =
                 o.status === 'out_for_delivery' && tenant.driverPhone
-                  ? `\n  🚚 Driver: ${tenant.driverName || 'Tempo'} · ${tenant.driverPhone}`
+                  ? `\n  🚚 ${cleanDriverLabel(tenant.driverName)} · ${formatIndianPhone(tenant.driverPhone)}`
                   : '';
-              return `• *#${o.orderNumber}* — ₹${o.totalAmount.toLocaleString('en-IN')}\n  Status: *${o.status.replace(/_/g, ' ').toUpperCase()}* · ${o.paymentMethod.toUpperCase()} (${o.paymentStatus})${driverLine}`;
+              const areaLine = isMeaningfulAreaLabel(o.deliveryArea) ? ` · ${o.deliveryArea}` : '';
+              return `• *#${o.orderNumber}* — ₹${o.totalAmount.toLocaleString('en-IN')}\n  ${itemsShort}${areaLine}\n  ${statusLabel(o.status)} · ${payLabel}${driverLine}`;
             })
             .join('\n\n')
-        : 'You have no orders yet. Tap *Rice Rates* to place your first order!';
+        : isTelugu(draft)
+          ? 'ఇంకా ఆర్డర్లు లేవు. మీ మొదటి ఆర్డర్ కోసం *బియ్యం రేట్లు* నొక్కండి!'
+          : 'You have no orders yet. Tap *Rice Rates* to place your first order!';
     const reply = await sendAndStoreReply({
       tenant,
       toPhone: customer.phone,
       content,
-      buttons: homeButtons(mine.length > 0, draft.lang || 'en'),
+      buttons: myOrdersButtons(mine.length > 0, draft.lang || 'en'),
       engine: 'local-engine',
       sourceChannel: input.sourceChannel,
     });
@@ -1249,53 +1618,55 @@ export async function processInboundMessage(
   if (input.buttonId === 'cmd_change_qty') {
     const firstId = draft.items?.[0]?.productId || draft.pendingProductId;
     const p = products.find((x) => x.id === firstId) || products[0];
-    draft = { ...draft, pendingProductId: p.id, stage: 'awaiting_qty' };
-    await repo.setDraft(tenant.id, customer.phone, draft);
-    const reply = await sendAndStoreReply({
-      tenant,
-      toPhone: customer.phone,
-      content: `How many bags of *${p.name} (${p.unitLabel})*?\nRetail ₹${p.retailPrice} · Wholesale (${p.wholesaleMinQty}+): ₹${p.wholesalePrice}`,
-      buttons: qtyButtons(draft.lang || 'en'),
-      engine: 'local-engine',
-      sourceChannel: input.sourceChannel,
-    });
-    return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
+    if (p) {
+      draft = stampDraft({ ...draft, pendingProductId: p.id, stage: 'awaiting_qty' });
+      await repo.setDraft(tenant.id, customer.phone, draft);
+      const reply = await sendAndStoreReply({
+        tenant,
+        toPhone: customer.phone,
+        content: isTelugu(draft)
+          ? `*${cleanProductDisplayName(p.name, p.unitLabel)}* ఎన్ని బస్తాలు కావాలి?\nరిటైల్ ₹${p.retailPrice.toLocaleString('en-IN')} · హోల్‌సేల్ (${p.wholesaleMinQty}+): ₹${p.wholesalePrice.toLocaleString('en-IN')}`
+          : `How many bags of *${cleanProductDisplayName(p.name, p.unitLabel)}*?\nRetail ₹${p.retailPrice.toLocaleString('en-IN')} · Wholesale (${p.wholesaleMinQty}+): ₹${p.wholesalePrice.toLocaleString('en-IN')}`,
+        buttons: qtyButtons(draft.lang || 'en', p),
+        engine: 'local-engine',
+        sourceChannel: input.sourceChannel,
+      });
+      return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
+    }
   }
 
   if (input.buttonId?.startsWith('pick_')) {
     const pid = input.buttonId.replace('pick_', '');
-    const p = products.find((x) => x.id === pid);
+    const p = products.find((x) => x.id === pid && x.isActive && x.stockQty > 0);
     if (p) {
-      // Honor previously stated quantity (e.g. "2 bags kavali" -> tapped Sona Masoori)
       if (draft.pendingQty && draft.pendingQty > 0) {
-        const qty = draft.pendingQty;
+        const qty = Math.min(draft.pendingQty, p.stockQty);
         const nextItems = [...(draft.items || [])];
         const idx = nextItems.findIndex((i) => i.productId === p.id);
         if (idx >= 0) nextItems[idx] = { productId: p.id, qty };
         else nextItems.push({ productId: p.id, qty });
-        draft = { ...draft, items: nextItems, pendingProductId: undefined, pendingQty: undefined };
+        draft = stampDraft({ ...draft, items: nextItems, pendingProductId: undefined, pendingQty: undefined });
         const { reply } = await advanceCartReply({
           tenant,
           products,
           phone: customer.phone,
           draft,
-          prefix: `✅ Added ${qty}× *${p.name} (${p.unitLabel})*`,
+          prefix: `✅ Added ${qty}× *${cleanProductDisplayName(p.name, p.unitLabel)}*`,
           engine: 'local-engine',
           sourceChannel: input.sourceChannel,
         });
         return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
       }
-      draft = { ...draft, pendingProductId: p.id, stage: 'awaiting_qty' };
+      draft = stampDraft({ ...draft, pendingProductId: p.id, stage: 'awaiting_qty' });
       await repo.setDraft(tenant.id, customer.phone, draft);
       const reply = await sendAndStoreReply({
         tenant,
         toPhone: customer.phone,
         headerImageUrl: getProductImageUrl(p),
-        header: `${p.name} (${p.unitLabel})`,
         content: isTelugu(draft)
-          ? `*${p.name}* (${p.unitLabel})\nరిటైల్ ₹${p.retailPrice.toLocaleString('en-IN')} · హోల్‌సేల్ (${p.wholesaleMinQty}+) ₹${p.wholesalePrice.toLocaleString('en-IN')}\nస్టాక్: ${p.stockQty}`
-          : `*${p.name}* (${p.unitLabel})\nRetail ₹${p.retailPrice.toLocaleString('en-IN')} · Wholesale (${p.wholesaleMinQty}+) ₹${p.wholesalePrice.toLocaleString('en-IN')}\n${p.stockQty} bags in stock`,
-        buttons: qtyButtons(draft.lang || 'en'),
+          ? `*${cleanProductDisplayName(p.name, p.unitLabel)}*\nరిటైల్ ₹${p.retailPrice.toLocaleString('en-IN')} · హోల్‌సేల్ (${p.wholesaleMinQty}+) ₹${p.wholesalePrice.toLocaleString('en-IN')}\nస్టాక్: ${p.stockQty}\n\nఎన్ని బస్తాలు కావాలి?`
+          : `*${cleanProductDisplayName(p.name, p.unitLabel)}*\nRetail ₹${p.retailPrice.toLocaleString('en-IN')} · Wholesale (${p.wholesaleMinQty}+) ₹${p.wholesalePrice.toLocaleString('en-IN')}\n${p.stockQty} bags in stock\n\nHow many bags would you like?`,
+        buttons: qtyButtons(draft.lang || 'en', p),
         engine: 'local-engine',
         sourceChannel: input.sourceChannel,
       });
@@ -1304,21 +1675,22 @@ export async function processInboundMessage(
   }
 
   if (input.buttonId?.startsWith('qty_')) {
-    const qty = Number(input.buttonId.replace('qty_', '')) || 1;
-    const targetId = draft.pendingProductId || draft.items?.[0]?.productId || products[0].id;
-    const p = products.find((x) => x.id === targetId);
+    const qtyRaw = Number(input.buttonId.replace('qty_', '')) || 1;
+    const targetId = draft.pendingProductId || draft.items?.[0]?.productId || products[0]?.id;
+    const p = products.find((x) => x.id === targetId && x.stockQty > 0);
     if (p) {
+      const qty = Math.min(qtyRaw, p.stockQty);
       const nextItems = [...(draft.items || [])];
       const idx = nextItems.findIndex((i) => i.productId === p.id);
       if (idx >= 0) nextItems[idx] = { productId: p.id, qty };
       else nextItems.push({ productId: p.id, qty });
-      draft = { ...draft, items: nextItems, pendingProductId: undefined };
+      draft = stampDraft({ ...draft, items: nextItems, pendingProductId: undefined, pendingQty: undefined });
       const { reply } = await advanceCartReply({
         tenant,
         products,
         phone: customer.phone,
         draft,
-        prefix: `✅ Added ${qty}× *${p.name} (${p.unitLabel})*`,
+        prefix: `✅ Added ${qty}× *${cleanProductDisplayName(p.name, p.unitLabel)}*`,
         engine: 'local-engine',
         sourceChannel: input.sourceChannel,
       });
@@ -1375,11 +1747,15 @@ export async function processInboundMessage(
           : input.buttonId === 'confirm_order_upi'
             ? 'upi'
             : draft.paymentMethod || 'upi';
+      const itemsToOrder = draft.items;
+      const preservedLang = draft.lang;
+      // Clear draft BEFORE submitting to prevent double-submit on rapid double-tap
+      await repo.setDraft(tenant.id, customer.phone, preservedLang ? { lang: preservedLang } : {});
 
       const res = await submitOrderAndAlertOwner({
         tenant,
         customer,
-        items: draft.items,
+        items: itemsToOrder,
         paymentMethod,
         deliveryArea: draft.deliveryArea || customer.area,
         deliveryAddress: draft.deliveryAddress || customer.address,
@@ -1388,7 +1764,6 @@ export async function processInboundMessage(
         notes: resolvedVoiceTranscript ? 'Ordered via voice note' : null,
         sourceChannel: input.sourceChannel,
       });
-      await repo.setDraft(tenant.id, customer.phone, {});
       return {
         latencyMs: Date.now() - started,
         engine: 'local-engine',
@@ -1398,6 +1773,17 @@ export async function processInboundMessage(
         order: res.order,
       };
     }
+    const reply = await sendAndStoreReply({
+      tenant,
+      toPhone: customer.phone,
+      content: isTelugu(draft)
+        ? 'మీ కార్ట్ ఖాళీగా ఉంది లేదా ఆర్డర్ ఇప్పటికే పంపబడింది. *నా ఆర్డర్లు* లేదా *బియ్యం రేట్లు* నొక్కండి.'
+        : 'Your cart is empty or this order was already submitted. Check *My Orders* or tap *Rice Rates*!',
+      buttons: homeButtons(true, draft.lang || 'en'),
+      engine: 'local-engine',
+      sourceChannel: input.sourceChannel,
+    });
+    return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
   }
 
   // ── 3. Deterministic State-Machine First (NEVER loses cart or asks prod_sm25!) ─
@@ -1428,7 +1814,7 @@ export async function processInboundMessage(
 
   // 3b. Confirmation reply ("Yes" / "Ok" / "Confirm" / "Chey") when cart is ready!
   if (isAffirmative(rawText) && draft.items && draft.items.length > 0) {
-    if (!draft.deliveryArea && !draft.deliveryLat) {
+    if (!draft.deliveryArea && draft.deliveryLat == null) {
       const { reply } = await advanceCartReply({
         tenant,
         products,
@@ -1450,10 +1836,13 @@ export async function processInboundMessage(
       });
       return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
     }
+    const itemsToOrder = draft.items;
+    const preservedLang = draft.lang;
+    await repo.setDraft(tenant.id, customer.phone, preservedLang ? { lang: preservedLang } : {});
     const res = await submitOrderAndAlertOwner({
       tenant,
       customer,
-      items: draft.items,
+      items: itemsToOrder,
       paymentMethod: draft.paymentMethod,
       deliveryArea: draft.deliveryArea || customer.area,
       deliveryAddress: draft.deliveryAddress || customer.address,
@@ -1462,7 +1851,6 @@ export async function processInboundMessage(
       notes: resolvedVoiceTranscript ? 'Ordered via voice note' : null,
       sourceChannel: input.sourceChannel,
     });
-    await repo.setDraft(tenant.id, customer.phone, {});
     return {
       latencyMs: Date.now() - started,
       engine: 'local-engine',
@@ -1475,48 +1863,50 @@ export async function processInboundMessage(
 
   // 3c. Product mentioned (handles "6 bags Sona Masoori 25kg", "Sona masoori 2tkg", "2 basmati Uppal")
   if (matchedProduct) {
-    if (explicitQty) {
+    const qtyToUse = explicitQty || draft.pendingQty;
+    if (qtyToUse) {
+      const clampedQty = Math.min(qtyToUse, matchedProduct.stockQty);
       const nextItems = [...(draft.items || [])];
       const idx = nextItems.findIndex((i) => i.productId === matchedProduct.id);
-      if (idx >= 0) nextItems[idx] = { productId: matchedProduct.id, qty: explicitQty };
-      else nextItems.push({ productId: matchedProduct.id, qty: explicitQty });
-      draft = {
+      if (idx >= 0) nextItems[idx] = { productId: matchedProduct.id, qty: clampedQty };
+      else nextItems.push({ productId: matchedProduct.id, qty: clampedQty });
+      draft = stampDraft({
         ...draft,
         items: nextItems,
         pendingProductId: undefined,
+        pendingQty: undefined,
         ...(detectedArea ? { deliveryArea: detectedArea.label, deliveryLat: detectedArea.lat, deliveryLng: detectedArea.lng } : {}),
         ...(detectedPayment ? { paymentMethod: detectedPayment } : {}),
-      };
+      });
       const { reply } = await advanceCartReply({
         tenant,
         products,
         phone: customer.phone,
         draft,
-        prefix: `${resolvedVoiceTranscript ? `🎙️ _"${resolvedVoiceTranscript}"_\n` : ''}✅ Added ${explicitQty}× *${matchedProduct.name} (${matchedProduct.unitLabel})*`,
+        prefix: `${resolvedVoiceTranscript ? `🎙️ _"${escapeWaText(resolvedVoiceTranscript)}"_\n` : ''}✅ Added ${clampedQty}× *${cleanProductDisplayName(matchedProduct.name, matchedProduct.unitLabel)}*`,
         engine: 'local-engine',
         sourceChannel: input.sourceChannel,
       });
       return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
     }
 
-    // Product mentioned WITHOUT qty → ask qty with 1/2/5 Bag buttons!
-    draft = {
+    // Product mentioned WITHOUT qty → ask qty clearly!
+    draft = stampDraft({
       ...draft,
       pendingProductId: matchedProduct.id,
       stage: 'awaiting_qty',
       ...(detectedArea ? { deliveryArea: detectedArea.label, deliveryLat: detectedArea.lat, deliveryLng: detectedArea.lng } : {}),
       ...(detectedPayment ? { paymentMethod: detectedPayment } : {}),
-    };
+    });
     await repo.setDraft(tenant.id, customer.phone, draft);
     const reply = await sendAndStoreReply({
       tenant,
       toPhone: customer.phone,
       headerImageUrl: getProductImageUrl(matchedProduct),
-      header: `${matchedProduct.name} (${matchedProduct.unitLabel})`,
       content: isTelugu(draft)
-        ? `*${matchedProduct.name}* (${matchedProduct.unitLabel})\nరిటైల్ ₹${matchedProduct.retailPrice.toLocaleString('en-IN')} · హోల్‌సేల్ (${matchedProduct.wholesaleMinQty}+) ₹${matchedProduct.wholesalePrice.toLocaleString('en-IN')}\nస్టాక్: ${matchedProduct.stockQty}`
-        : `*${matchedProduct.name}* (${matchedProduct.unitLabel})\nRetail ₹${matchedProduct.retailPrice.toLocaleString('en-IN')} · Wholesale (${matchedProduct.wholesaleMinQty}+) ₹${matchedProduct.wholesalePrice.toLocaleString('en-IN')}\n${matchedProduct.stockQty} bags in stock`,
-      buttons: qtyButtons(draft.lang || 'en'),
+        ? `*${cleanProductDisplayName(matchedProduct.name, matchedProduct.unitLabel)}*\nరిటైల్ ₹${matchedProduct.retailPrice.toLocaleString('en-IN')} · హోల్‌సేల్ (${matchedProduct.wholesaleMinQty}+) ₹${matchedProduct.wholesalePrice.toLocaleString('en-IN')}\nస్టాక్: ${matchedProduct.stockQty}\n\nఎన్ని బస్తాలు కావాలి?`
+        : `*${cleanProductDisplayName(matchedProduct.name, matchedProduct.unitLabel)}*\nRetail ₹${matchedProduct.retailPrice.toLocaleString('en-IN')} · Wholesale (${matchedProduct.wholesaleMinQty}+) ₹${matchedProduct.wholesalePrice.toLocaleString('en-IN')}\n${matchedProduct.stockQty} bags in stock\n\nHow many bags would you like?`,
+      buttons: qtyButtons(draft.lang || 'en', matchedProduct),
       engine: 'local-engine',
       sourceChannel: input.sourceChannel,
     });
@@ -1525,26 +1915,28 @@ export async function processInboundMessage(
 
   // 3d. Quantity reply ("Nak 2 bags kavali" or "2") when pendingProductId or single cart item exists!
   if (explicitQty && (draft.pendingProductId || draft.stage === 'awaiting_qty')) {
-    const pid = draft.pendingProductId || draft.items?.[0]?.productId || products[0].id;
-    const p = products.find((x) => x.id === pid);
+    const pid = draft.pendingProductId || draft.items?.[0]?.productId || products[0]?.id;
+    const p = products.find((x) => x.id === pid && x.isActive && x.stockQty > 0);
     if (p) {
+      const clampedQty = Math.min(explicitQty, p.stockQty);
       const nextItems = [...(draft.items || [])];
       const idx = nextItems.findIndex((i) => i.productId === p.id);
-      if (idx >= 0) nextItems[idx] = { productId: p.id, qty: explicitQty };
-      else nextItems.push({ productId: p.id, qty: explicitQty });
-      draft = {
+      if (idx >= 0) nextItems[idx] = { productId: p.id, qty: clampedQty };
+      else nextItems.push({ productId: p.id, qty: clampedQty });
+      draft = stampDraft({
         ...draft,
         items: nextItems,
         pendingProductId: undefined,
+        pendingQty: undefined,
         ...(detectedArea ? { deliveryArea: detectedArea.label, deliveryLat: detectedArea.lat, deliveryLng: detectedArea.lng } : {}),
         ...(detectedPayment ? { paymentMethod: detectedPayment } : {}),
-      };
+      });
       const { reply } = await advanceCartReply({
         tenant,
         products,
         phone: customer.phone,
         draft,
-        prefix: `✅ Added ${explicitQty}× *${p.name} (${p.unitLabel})*`,
+        prefix: `✅ Added ${clampedQty}× *${cleanProductDisplayName(p.name, p.unitLabel)}*`,
         engine: 'local-engine',
         sourceChannel: input.sourceChannel,
       });
@@ -1554,13 +1946,17 @@ export async function processInboundMessage(
 
   // 3e. Quantity without knowing variety yet ("2 bags kavali") -> show List Menu!
   if (explicitQty && !draft.items?.length && !draft.pendingProductId) {
-    draft = { ...draft, pendingQty: explicitQty };
+    draft = stampDraft({ ...draft, pendingQty: explicitQty });
     await repo.setDraft(tenant.id, customer.phone, draft);
     const reply = await sendAndStoreReply({
       tenant,
       toPhone: customer.phone,
-      header: `Which rice for ${explicitQty} bag${explicitQty > 1 ? 's' : ''}?`,
-      content: `Got it — *${explicitQty} bag${explicitQty > 1 ? 's' : ''}*! Tap *Choose Rice* below to pick your variety:`,
+      header: isTelugu(draft)
+        ? `${explicitQty} బస్తాలకు ఏ బియ్యం?`
+        : `Which rice for ${explicitQty} bag${explicitQty > 1 ? 's' : ''}?`,
+      content: isTelugu(draft)
+        ? `*${explicitQty} బస్తాలు* గుర్తించాము! కింది *Choose Rice* నొక్కి బియ్యం ఎంచుకోండి:`
+        : `Got it — *${explicitQty} bag${explicitQty > 1 ? 's' : ''}*! Tap *Choose Rice* below to pick your variety:`,
       listMenu: buildCatalogListMenu(products),
       engine: 'local-engine',
       sourceChannel: input.sourceChannel,
@@ -1568,31 +1964,49 @@ export async function processInboundMessage(
     return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
   }
 
-  // 3f. Delivery area reply — reject vague single words like "hyd" and ask for GPS pin!
-  if ((detectedArea || draft.stage === 'awaiting_area') && draft.items && draft.items.length > 0 && rawText.length >= 2 && rawText.length <= 100 && !/[?]/.test(rawText) && !/(rate|price|hi|hello|best|sugar|diabet)/i.test(lower)) {
+  // 3f. Delivery area reply — reject vague single words and skip non-address phrases!
+  const looksLikeNonAddress =
+    /[?]/.test(rawText) ||
+    /\b(rate|rates|price|hi|hello|best|sugar|diabet|help|why|when|how|tomorrow|evening|morning|free delivery|timing|time|open|close|undha|unda|epudu|eppudu|card|upi|cod|pay|order)\b/i.test(
+      lower
+    );
+  if (
+    (detectedArea || draft.stage === 'awaiting_area') &&
+    draft.items &&
+    draft.items.length > 0 &&
+    rawText.length >= 3 &&
+    rawText.length <= 100 &&
+    !looksLikeNonAddress
+  ) {
     if (isVagueLocation(rawText)) {
       const reply = await sendAndStoreReply({
         tenant,
         toPhone: customer.phone,
-        content: `*"${rawText}"* is too broad for our driver to find! 📍\n\nTap *Send location* below to drop your exact pin on the map (or type area + landmark, e.g. _KPHB Phase 3, Near Metro_).`,
+        content: isTelugu(draft)
+          ? `*"${escapeWaText(rawText)}"* చాలా సాధారణంగా ఉంది 📍\n\nకింది *Send location* బటన్ నొక్కి మీ లొకేషన్ షేర్ చేయండి (లేదా పూర్తి ఏరియా + ల్యాండ్‌మార్క్ టైప్ చేయండి).`
+          : `*"${escapeWaText(rawText)}"* is too broad for delivery 📍\n\nTap *Send location* below — or type your area + landmark (e.g. _KPHB Phase 3, Near Metro_).`,
         requestLocation: true,
         engine: 'local-engine',
         sourceChannel: input.sourceChannel,
       });
       return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
     }
-    draft = {
+    draft = stampDraft({
       ...draft,
       deliveryArea: detectedArea?.label || rawText,
-      deliveryLat: detectedArea?.lat ?? draft.deliveryLat,
-      deliveryLng: detectedArea?.lng ?? draft.deliveryLng,
-    };
+      deliveryAddress: detectedArea?.label || rawText,
+      // Clear stale pin coordinates when user types a new area without coords
+      deliveryLat: detectedArea?.lat,
+      deliveryLng: detectedArea?.lng,
+    });
     const { reply } = await advanceCartReply({
       tenant,
       products,
       phone: customer.phone,
       draft,
-      prefix: `📍 Delivery area saved: *${draft.deliveryArea}*`,
+      prefix: isTelugu(draft)
+        ? `📍 డెలివరీ ఏరియా సేవ్ అయింది: *${escapeWaText(draft.deliveryArea || rawText)}*`
+        : `📍 Delivery area saved: *${escapeWaText(draft.deliveryArea || rawText)}*`,
       engine: 'local-engine',
       sourceChannel: input.sourceChannel,
     });
@@ -1637,20 +2051,26 @@ export async function processInboundMessage(
   // 3h. Greeting -> Branded Image Banner + Official Business Buttons!
   if (isGreeting(rawText)) {
     const allOrders = await repo.listOrders(tenant.id);
-    const hasPrev = allOrders.some((o) => o.customerPhone === customer.phone);
+    const hasPrev = allOrders.some((o) => samePhoneDigits(o.customerPhone, customer.phone));
     const lang = draft.lang || 'en';
+    const cartNote =
+      draft.items && draft.items.length > 0
+        ? lang === 'te'
+          ? `\n\n🛒 మీ కార్ట్‌లో ${draft.items.reduce((s, i) => s + i.qty, 0)} బస్తాలు ఉన్నాయి.`
+          : `\n\n🛒 You have ${draft.items.reduce((s, i) => s + i.qty, 0)} bag(s) in your cart.`
+        : '';
     const reply = await sendAndStoreReply({
       tenant,
       toPhone: customer.phone,
       headerImageUrl: getWelcomeBannerUrl(),
       content:
         lang === 'te'
-          ? `నమస్కారం! 🙏 *${tenant.name}*\nతాజా బియ్యం బస్తాలు నేరుగా మీ ఇంటి వద్దకే.`
-          : `*${tenant.name}*\nFresh milled rice delivered across ${tenant.city}.`,
+          ? `నమస్కారం! 🙏 *${tenant.name}*\nతాజా బియ్యం బస్తాలు నేరుగా మీ ఇంటి వద్దకే.\n*${tenant.freeDeliveryMinBags}+ బస్తాలకు ఫ్రీ డెలివరీ!*${cartNote}`
+          : `*${tenant.name}*\nFresh milled rice delivered across ${tenant.city}.${cartNote}`,
       footer:
         lang === 'te'
-          ? `${tenant.freeDeliveryMinBags}+ బస్తాలకు ఫ్రీ · English కోసం "language"`
-          : `Free delivery ${tenant.freeDeliveryMinBags}+ bags · Reply "Telugu" for తెలుగు`,
+          ? `English కోసం "English" · సహాయానికి "Help"`
+          : `Free delivery ${tenant.freeDeliveryMinBags}+ bags · "Telugu" / "Help"`,
       buttons: welcomeButtons(hasPrev, lang),
       engine: 'local-engine',
       sourceChannel: input.sourceChannel,
@@ -1726,9 +2146,13 @@ export async function processInboundMessage(
     tenant,
     toPhone: customer.phone,
     content: draft.items?.length
-      ? `Here's your current cart:\n\n${formatCartBlock(tenant, products, draft)}\n\nTap a button below to continue:`
-      : `Tap *Rice Rates* to pick a variety, or type like *"2 bags Sona Masoori 25kg Uppal"*.`,
-    buttons: buttonsForDraftStage(draft),
+      ? isTelugu(draft)
+        ? `మీ ప్రస్తుత కార్ట్:\n\n${formatCartBlock(tenant, products, draft)}\n\nకొనసాగడానికి కింది బటన్ నొక్కండి:`
+        : `Here's your current cart:\n\n${formatCartBlock(tenant, products, draft)}\n\nTap a button below to continue:`
+      : isTelugu(draft)
+        ? `ధరలు చూడటానికి *బియ్యం రేట్లు* నొక్కండి లేదా *"2 bags Sona Masoori 25kg Uppal"* అని టైప్ చేయండి.`
+        : `Tap *Rice Rates* to browse, or type like *"2 bags Sona Masoori 25kg Uppal"*.`,
+    buttons: buttonsForDraftStage(draft, products),
     engine: 'local-engine',
     sourceChannel: input.sourceChannel,
   });
