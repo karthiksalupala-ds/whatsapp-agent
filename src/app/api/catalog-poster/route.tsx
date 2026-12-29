@@ -51,7 +51,9 @@ export async function GET(request: Request) {
     day: '2-digit',
     month: 'short',
     year: 'numeric',
-  }).format(new Date());
+  })
+    .format(new Date())
+    .toUpperCase();
 
   return new ImageResponse(
     (
@@ -70,6 +72,7 @@ export async function GET(request: Request) {
         <div
           style={{
             display: 'flex',
+            flexDirection: 'row',
             justifyContent: 'space-between',
             alignItems: 'center',
             backgroundColor: '#0F172A',
@@ -79,26 +82,25 @@ export async function GET(request: Request) {
             marginBottom: '28px',
           }}
         >
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+            <div style={{ display: 'flex', flexDirection: 'row' }}>
               <div
                 style={{
+                  display: 'flex',
                   backgroundColor: '#0E8A4D',
                   color: '#FFFFFF',
-                  padding: '6px 14px',
+                  padding: '6px 16px',
                   borderRadius: '999px',
                   fontSize: '18px',
                   fontWeight: 700,
                 }}
               >
-                LIVE RATES · {dateLabel.toUpperCase()}
+                {`LIVE RATES · ${dateLabel}`}
               </div>
             </div>
-            <div style={{ fontSize: '42px', fontWeight: 700, letterSpacing: '-0.02em' }}>
-              {title}
-            </div>
-            <div style={{ fontSize: '21px', color: '#CBD5E1' }}>
-              Freshly milled in Telangana · {city} delivery
+            <div style={{ display: 'flex', fontSize: '42px', fontWeight: 700 }}>{title}</div>
+            <div style={{ display: 'flex', fontSize: '21px', color: '#CBD5E1' }}>
+              {`Freshly milled in Telangana · ${city} delivery`}
             </div>
           </div>
 
@@ -110,12 +112,15 @@ export async function GET(request: Request) {
               justifyContent: 'center',
               backgroundColor: '#0E8A4D',
               borderRadius: '20px',
-              padding: '18px 24px',
-              textAlign: 'center',
+              padding: '18px 26px',
             }}
           >
-            <div style={{ fontSize: '16px', color: '#D9FDD3', fontWeight: 600 }}>FREE DELIVERY</div>
-            <div style={{ fontSize: '34px', fontWeight: 800, color: '#FFFFFF' }}>{freeMin}+ Bags</div>
+            <div style={{ display: 'flex', fontSize: '16px', color: '#D9FDD3', fontWeight: 700 }}>
+              FREE DELIVERY
+            </div>
+            <div style={{ display: 'flex', fontSize: '34px', fontWeight: 800, color: '#FFFFFF' }}>
+              {`${freeMin}+ Bags`}
+            </div>
           </div>
         </div>
 
@@ -123,9 +128,9 @@ export async function GET(request: Request) {
         <div
           style={{
             display: 'flex',
+            flexDirection: 'row',
             flexWrap: 'wrap',
             gap: '24px',
-            flex: 1,
             justifyContent: 'space-between',
           }}
         >
@@ -145,7 +150,6 @@ export async function GET(request: Request) {
                   overflow: 'hidden',
                 }}
               >
-                {/* Real Photo */}
                 <div
                   style={{
                     display: 'flex',
@@ -155,15 +159,16 @@ export async function GET(request: Request) {
                     backgroundColor: '#EFEAE2',
                   }}
                 >
-                  {imgUri && (
+                  {imgUri ? (
                     <img
                       src={imgUri}
                       alt={p.name}
                       style={{ width: '482px', height: '206px', objectFit: 'cover' }}
                     />
-                  )}
+                  ) : null}
                   <div
                     style={{
+                      display: 'flex',
                       position: 'absolute',
                       top: '14px',
                       left: '14px',
@@ -179,6 +184,7 @@ export async function GET(request: Request) {
                   </div>
                   <div
                     style={{
+                      display: 'flex',
                       position: 'absolute',
                       top: '14px',
                       right: '14px',
@@ -190,11 +196,10 @@ export async function GET(request: Request) {
                       fontWeight: 700,
                     }}
                   >
-                    {p.stockQty} left
+                    {`${p.stockQty} left`}
                   </div>
                 </div>
 
-                {/* Pricing Body */}
                 <div
                   style={{
                     display: 'flex',
@@ -203,23 +208,24 @@ export async function GET(request: Request) {
                     gap: '8px',
                   }}
                 >
-                  <div style={{ fontSize: '23px', fontWeight: 700, color: '#0F172A' }}>
+                  <div style={{ display: 'flex', fontSize: '23px', fontWeight: 700, color: '#0F172A' }}>
                     {p.name}
                   </div>
                   <div
                     style={{
                       display: 'flex',
+                      flexDirection: 'row',
                       justifyContent: 'space-between',
                       alignItems: 'center',
                       marginTop: '4px',
                     }}
                   >
                     <div style={{ display: 'flex', flexDirection: 'column' }}>
-                      <div style={{ fontSize: '14px', color: '#64748B', fontWeight: 600 }}>
+                      <div style={{ display: 'flex', fontSize: '14px', color: '#64748B', fontWeight: 600 }}>
                         RETAIL RATE
                       </div>
-                      <div style={{ fontSize: '29px', fontWeight: 800, color: '#0F172A' }}>
-                        Rs.{p.retailPrice.toLocaleString('en-IN')}
+                      <div style={{ display: 'flex', fontSize: '29px', fontWeight: 800, color: '#0F172A' }}>
+                        {`Rs.${p.retailPrice.toLocaleString('en-IN')}`}
                       </div>
                     </div>
 
@@ -233,11 +239,11 @@ export async function GET(request: Request) {
                         borderRadius: '14px',
                       }}
                     >
-                      <div style={{ fontSize: '13px', color: '#0E8A4D', fontWeight: 700 }}>
-                        WHOLESALE ({p.wholesaleMinQty}+)
+                      <div style={{ display: 'flex', fontSize: '13px', color: '#0E8A4D', fontWeight: 700 }}>
+                        {`WHOLESALE (${p.wholesaleMinQty}+)`}
                       </div>
-                      <div style={{ fontSize: '26px', fontWeight: 800, color: '#0E8A4D' }}>
-                        Rs.{p.wholesalePrice.toLocaleString('en-IN')}
+                      <div style={{ display: 'flex', fontSize: '26px', fontWeight: 800, color: '#0E8A4D' }}>
+                        {`Rs.${p.wholesalePrice.toLocaleString('en-IN')}`}
                       </div>
                     </div>
                   </div>
@@ -251,6 +257,7 @@ export async function GET(request: Request) {
         <div
           style={{
             display: 'flex',
+            flexDirection: 'row',
             justifyContent: 'space-between',
             alignItems: 'center',
             marginTop: '24px',
@@ -260,11 +267,12 @@ export async function GET(request: Request) {
             padding: '20px 30px',
           }}
         >
-          <div style={{ fontSize: '21px', fontWeight: 600, color: '#0F172A' }}>
-            Tap Choose Rice below or send a Telugu / English voice note to order
+          <div style={{ display: 'flex', fontSize: '21px', fontWeight: 600, color: '#0F172A' }}>
+            Tap Choose Rice below or send a Telugu / English voice note
           </div>
           <div
             style={{
+              display: 'flex',
               backgroundColor: '#E7F8EE',
               color: '#0E8A4D',
               padding: '8px 18px',
@@ -273,7 +281,7 @@ export async function GET(request: Request) {
               fontWeight: 700,
             }}
           >
-            UPI · COD · GPS Tracking
+            UPI · COD · GPS Track
           </div>
         </div>
       </div>
