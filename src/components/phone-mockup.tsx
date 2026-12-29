@@ -169,6 +169,17 @@ export function PhoneMockup({
                         : 'rounded-tr-[2px] bg-white border border-[#E2E8F0]'
                     )}
                   >
+                    {/* Optional rich WhatsApp Image header */}
+                    {msg.meta?.headerImageUrl && (
+                      <div className="-mx-1.5 -mt-0.5 mb-2 overflow-hidden rounded-lg border border-black/5 bg-white">
+                        <img
+                          src={msg.meta.headerImageUrl}
+                          alt={msg.meta.header || 'Product'}
+                          className="h-32 w-full object-cover"
+                        />
+                      </div>
+                    )}
+
                     {/* Voice note pill */}
                     {msg.messageType === 'voice' && (
                       <div className="mb-1.5 flex items-center gap-2 rounded-lg bg-[#075E54]/8 px-2 py-1.5 text-[11px] font-medium text-[#075E54]">

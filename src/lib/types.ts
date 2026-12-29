@@ -134,6 +134,8 @@ export interface MessageMeta {
   buttons?: InteractiveButton[];
   listMenu?: InteractiveListMenu;
   header?: string;
+  headerImageUrl?: string;
+  qrImageUrl?: string;
   footer?: string;
   invoiceUrl?: string;
   invoiceFilename?: string;
@@ -183,6 +185,7 @@ export interface ConversationDraft {
   deliveryLng?: number;
   awaitingConfirmation?: boolean;
   paymentMethod?: PaymentMethod;
+  lang?: 'en' | 'te';
   lastUpdatedAt?: string;
 }
 

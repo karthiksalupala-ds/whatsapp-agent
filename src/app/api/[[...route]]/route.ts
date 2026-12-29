@@ -19,6 +19,8 @@ import {
   rejectOrderWorkflow,
 } from '@/lib/workflows';
 import { generateInvoicePdfBuffer } from '@/lib/invoice';
+import QRCode from 'qrcode';
+import { buildUpiLink } from '@/lib/utils';
 import { buildOrdersCsv } from '@/lib/sheets-export';
 import { downloadWhatsAppMedia, sendWhatsAppTypingIndicator } from '@/lib/whatsapp-cloud';
 import { DEMO_CUSTOMER_PHONE, RICE_MILL_TENANT_ID } from '@/db/seed-data';
@@ -164,6 +166,34 @@ app.post('/orders/:id/paid', async (c) => {
   if (!tenant) return c.json({ error: 'Tenant not found' }, 404);
   const order = await markPaidWorkflow(tenant, c.req.param('id'));
   return c.json({ ok: true, order });
+});
+
+// Real scannable UPI QR PNG for instant in-chat WhatsApp payments
+app.get('/orders/:id/qr.png', async (c) => {
+  const tenantId = c.req.query('tenantId') || RICE_MILL_TENANT_ID;
+  const [tenant, order] = await Promise.all([
+    repo.getTenant(tenantId),
+    repo.getOrder(tenantId, c.req.param('id')),
+  ]);
+  if (!tenant || !order) return c.json({ error: 'Order not found' }, 404);
+  const upiLink = buildUpiLink({
+    upiId: tenant.upiId,
+    payeeName: tenant.upiName,
+    amount: order.totalAmount,
+    note: `Order ${order.orderNumber}`,
+  });
+  const qrBuffer = await QRCode.toBuffer(upiLink, {
+    width: 520,
+    margin: 3,
+    color: { dark: '#0F172A', light: '#FFFFFF' },
+  });
+  return new Response(new Uint8Array(qrBuffer), {
+    status: 200,
+    headers: {
+      'Content-Type': 'image/png',
+      'Cache-Control': 'no-store',
+    },
+  });
 });
 
 // Real PDF Bill + UPI QR download/preview

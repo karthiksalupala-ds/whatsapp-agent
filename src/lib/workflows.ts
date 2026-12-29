@@ -257,6 +257,7 @@ export async function approveOrderWorkflow(params: {
   }
 
   const invoiceUrl = `/api/orders/${updated.id}/invoice?tenantId=${encodeURIComponent(params.tenant.id)}`;
+  const qrImageUrl = `/api/orders/${updated.id}/qr.png?tenantId=${encodeURIComponent(params.tenant.id)}`;
   const upiLink = buildUpiLink({
     upiId: params.tenant.upiId,
     payeeName: params.tenant.upiName,
@@ -272,7 +273,9 @@ export async function approveOrderWorkflow(params: {
     `Mode: ${updated.paymentMethod.toUpperCase()}`,
     updated.paymentMethod === 'upi' ? `UPI ID: ${params.tenant.upiId}` : 'Pay Cash on Delivery.',
     '',
-    `📄 Your PDF Bill + UPI QR is attached below.`,
+    updated.paymentMethod === 'upi'
+      ? `📄 PDF Bill + instant UPI QR attached below!`
+      : `📄 Your PDF Bill is attached below.`,
   ].join('\n');
 
   const customerMessage = await repo.addMessage(params.tenant.id, {
@@ -287,16 +290,26 @@ export async function approveOrderWorkflow(params: {
       orderNumber: updated.orderNumber,
       invoiceUrl,
       invoiceFilename: `${updated.orderNumber}-bill.pdf`,
+      ...(updated.paymentMethod === 'upi' ? { qrImageUrl } : {}),
       upiLink,
     },
   });
 
-  await sendWhatsAppCloudMessage({
-    to: updated.customerPhone,
-    body: custText,
-    documentUrl: `${appConfig.appUrl}${invoiceUrl}`,
-    documentFilename: `${updated.orderNumber}-bill.pdf`,
-  });
+  if (existing.sourceChannel === 'whatsapp') {
+    await sendWhatsAppCloudMessage({
+      to: updated.customerPhone,
+      body: custText,
+      documentUrl: `${appConfig.appUrl}${invoiceUrl}`,
+      documentFilename: `${updated.orderNumber}-bill.pdf`,
+    });
+    if (updated.paymentMethod === 'upi') {
+      await sendWhatsAppCloudMessage({
+        to: updated.customerPhone,
+        imageUrl: `${appConfig.appUrl}${qrImageUrl}`,
+        body: `Scan to pay *₹${updated.totalAmount.toLocaleString('en-IN')}* for Order *#${updated.orderNumber}*\nUPI: ${params.tenant.upiId}\nSupports PhonePe, GPay, Paytm & BHIM.`,
+      });
+    }
+  }
 
   const ownerButtons = [
     { id: `dispatch_${updated.id}`, title: 'Dispatch Order' },

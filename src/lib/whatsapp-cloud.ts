@@ -17,7 +17,9 @@ export async function sendWhatsAppCloudMessage(params: {
   buttons?: InteractiveButton[];
   listMenu?: InteractiveListMenu;
   header?: string;
+  headerImageUrl?: string;
   footer?: string;
+  imageUrl?: string;
   documentUrl?: string;
   documentFilename?: string;
 }): Promise<{ ok: boolean; skipped?: boolean; error?: string }> {
@@ -45,6 +47,16 @@ export async function sendWhatsAppCloudMessage(params: {
         caption: params.body.slice(0, 1024),
       },
     };
+  } else if (params.imageUrl && (!params.buttons || params.buttons.length === 0)) {
+    payload = {
+      messaging_product: 'whatsapp',
+      to: cleanTo,
+      type: 'image',
+      image: {
+        link: params.imageUrl,
+        caption: params.body.slice(0, 1024),
+      },
+    };
   } else if (params.listMenu && params.listMenu.sections.length > 0) {
     payload = {
       messaging_product: 'whatsapp',
@@ -69,13 +81,18 @@ export async function sendWhatsAppCloudMessage(params: {
       },
     };
   } else if (params.buttons && params.buttons.length > 0) {
+    const headerBlock = params.headerImageUrl
+      ? { type: 'image', image: { link: params.headerImageUrl } }
+      : params.header
+        ? { type: 'text', text: params.header.slice(0, 60) }
+        : undefined;
     payload = {
       messaging_product: 'whatsapp',
       to: cleanTo,
       type: 'interactive',
       interactive: {
         type: 'button',
-        ...(params.header ? { header: { type: 'text', text: params.header.slice(0, 60) } } : {}),
+        ...(headerBlock ? { header: headerBlock } : {}),
         body: { text: params.body.slice(0, 1024) },
         ...(params.footer ? { footer: { text: params.footer.slice(0, 60) } } : {}),
         action: {

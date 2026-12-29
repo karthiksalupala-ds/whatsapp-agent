@@ -222,6 +222,44 @@ function buttonsForDraftStage(draft: ConversationDraft): InteractiveButton[] {
   ];
 }
 
+function getWelcomeBannerUrl(): string {
+  return `${appConfig.appUrl}/images/welcome-banner.jpg`;
+}
+
+function getProductImageUrl(product: Product): string {
+  const name = `${product.sku} ${product.name}`.toLowerCase();
+  if (name.includes('basmati') || name.includes('bas-')) {
+    return `${appConfig.appUrl}/images/basmati.jpg`;
+  }
+  if (name.includes('hmt') || name.includes('kolam')) {
+    return `${appConfig.appUrl}/images/welcome-banner.jpg`;
+  }
+  return `${appConfig.appUrl}/images/sona-masoori.jpg`;
+}
+
+function isTelugu(draft: ConversationDraft): boolean {
+  return draft.lang === 'te';
+}
+
+function welcomeButtons(hasPreviousOrder: boolean, lang: 'en' | 'te'): InteractiveButton[] {
+  if (lang === 'te') {
+    return [
+      { id: 'cmd_catalog', title: 'బియ్యం రేట్లు' },
+      hasPreviousOrder
+        ? { id: 'cmd_reorder', title: 'మళ్ళీ ఆర్డర్' }
+        : { id: 'cmd_sample_order', title: 'త్వరిత ఆర్డర్' },
+      { id: 'lang_en', title: 'English' },
+    ];
+  }
+  return [
+    { id: 'cmd_catalog', title: 'Rice Rates' },
+    hasPreviousOrder
+      ? { id: 'cmd_reorder', title: 'Order Again' }
+      : { id: 'cmd_sample_order', title: 'Quick Order' },
+    { id: 'lang_te', title: 'తెలుగు' },
+  ];
+}
+
 async function sendAndStoreReply(params: {
   tenant: Tenant;
   toPhone: string;
@@ -229,6 +267,7 @@ async function sendAndStoreReply(params: {
   buttons?: InteractiveButton[];
   listMenu?: InteractiveListMenu;
   header?: string;
+  headerImageUrl?: string;
   footer?: string;
   engine: 'gemini' | 'openrouter' | 'local-engine' | 'system';
   sourceChannel: 'whatsapp' | 'simulator';
@@ -245,6 +284,7 @@ async function sendAndStoreReply(params: {
       ...(params.buttons ? { buttons: params.buttons } : {}),
       ...(params.listMenu ? { listMenu: params.listMenu } : {}),
       ...(params.header ? { header: params.header } : {}),
+      ...(params.headerImageUrl ? { headerImageUrl: params.headerImageUrl } : {}),
       ...(params.footer ? { footer: params.footer } : {}),
     },
   });
@@ -256,6 +296,7 @@ async function sendAndStoreReply(params: {
       buttons: params.buttons,
       listMenu: params.listMenu,
       header: params.header,
+      headerImageUrl: params.headerImageUrl,
       footer: params.footer,
     });
   }
@@ -812,6 +853,60 @@ export async function processInboundMessage(
     return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
   }
 
+  if (input.buttonId === 'lang_te' || input.buttonId === 'lang_en' || /^\s*(telugu|తెలుగు)\s*$/i.test(lower)) {
+    const nextLang: 'en' | 'te' =
+      input.buttonId === 'lang_en' ? 'en' : 'te';
+    draft = { ...draft, lang: nextLang };
+    await repo.setDraft(tenant.id, customer.phone, draft);
+    const allOrders = await repo.listOrders(tenant.id);
+    const hasPrev = allOrders.some((o) => o.customerPhone === customer.phone);
+    const reply = await sendAndStoreReply({
+      tenant,
+      toPhone: customer.phone,
+      headerImageUrl: getWelcomeBannerUrl(),
+      header: tenant.name,
+      content:
+        nextLang === 'te'
+          ? `నమస్కారం! 🙏 *${tenant.name}*\nతాజాగా మిల్లింగ్ చేసిన బియ్యం ${tenant.city} అంతటా డెలివరీ.\n\n*${tenant.freeDeliveryMinBags}+ బస్తాలకు ఫ్రీ డెలివరీ!* కింది బటన్ నొక్కండి:`
+          : `Language switched to *English*! 🌾\nFresh milled rice delivered across ${tenant.city}.\n\nTap below to browse rates or reorder:`,
+      footer:
+        nextLang === 'te'
+          ? `${tenant.freeDeliveryMinBags}+ బస్తాలకు ఫ్రీ డెలివరీ`
+          : `Free delivery on ${tenant.freeDeliveryMinBags}+ bags`,
+      buttons: welcomeButtons(hasPrev, nextLang),
+      engine: 'local-engine',
+      sourceChannel: input.sourceChannel,
+    });
+    return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
+  }
+
+  if (input.buttonId === 'cmd_reorder') {
+    const allOrders = await repo.listOrders(tenant.id);
+    const lastOrder = allOrders.find((o) => o.customerPhone === customer.phone);
+    if (lastOrder && lastOrder.items.length > 0) {
+      draft = {
+        ...draft,
+        items: lastOrder.items.map((i) => ({ productId: i.productId, qty: i.qty })),
+        deliveryArea: lastOrder.deliveryArea || draft.deliveryArea,
+        deliveryLat: lastOrder.deliveryLat ?? draft.deliveryLat,
+        deliveryLng: lastOrder.deliveryLng ?? draft.deliveryLng,
+        paymentMethod: lastOrder.paymentMethod,
+      };
+      const { reply } = await advanceCartReply({
+        tenant,
+        products,
+        phone: customer.phone,
+        draft,
+        prefix: isTelugu(draft)
+          ? `🔁 గత ఆర్డర్ *#${lastOrder.orderNumber}* లోడ్ చేసాము!`
+          : `🔁 Reloaded your last order *#${lastOrder.orderNumber}*!`,
+        engine: 'local-engine',
+        sourceChannel: input.sourceChannel,
+      });
+      return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
+    }
+  }
+
   if (input.buttonId === 'cmd_catalog') {
     const reply = await sendAndStoreReply({
       tenant,
@@ -901,12 +996,15 @@ export async function processInboundMessage(
       const reply = await sendAndStoreReply({
         tenant,
         toPhone: customer.phone,
+        headerImageUrl: getProductImageUrl(p),
         header: `${p.name} (${p.unitLabel})`,
-        content: `Retail: *₹${p.retailPrice}/bag*\nWholesale (${p.wholesaleMinQty}+ bags): *₹${p.wholesalePrice}/bag*\nIn stock: ${p.stockQty} bags\n\nTap quantity below or type a number:`,
+        content: isTelugu(draft)
+          ? `*${p.name} (${p.unitLabel})*\nరిటైల్: *₹${p.retailPrice}/బస్తా*\nహోల్‌సేల్ (${p.wholesaleMinQty}+): *₹${p.wholesalePrice}/బస్తా*\nస్టాక్: ${p.stockQty} బస్తాలు\n\nఎన్ని బస్తాలు కావాలి?`
+          : `*${p.name} (${p.unitLabel})*\nRetail: *₹${p.retailPrice}/bag*\nWholesale (${p.wholesaleMinQty}+ bags): *₹${p.wholesalePrice}/bag*\nIn stock: ${p.stockQty} bags\n\nTap quantity below or type a number:`,
         buttons: [
-          { id: 'qty_1', title: '1 Bag' },
-          { id: 'qty_2', title: '2 Bags' },
-          { id: 'qty_5', title: '5 Bags (Wholesale)' },
+          { id: 'qty_1', title: isTelugu(draft) ? '1 బస్తా' : '1 Bag' },
+          { id: 'qty_2', title: isTelugu(draft) ? '2 బస్తాలు' : '2 Bags' },
+          { id: 'qty_5', title: isTelugu(draft) ? '5 బస్తాలు' : '5 Bags (Wholesale)' },
         ],
         engine: 'local-engine',
         sourceChannel: input.sourceChannel,
@@ -1123,12 +1221,15 @@ export async function processInboundMessage(
     const reply = await sendAndStoreReply({
       tenant,
       toPhone: customer.phone,
+      headerImageUrl: getProductImageUrl(matchedProduct),
       header: `${matchedProduct.name} (${matchedProduct.unitLabel})`,
-      content: `Retail: *₹${matchedProduct.retailPrice}/bag*\nWholesale (${matchedProduct.wholesaleMinQty}+ bags): *₹${matchedProduct.wholesalePrice}/bag*\nIn stock: ${matchedProduct.stockQty} bags\n\nHow many bags do you need?`,
+      content: isTelugu(draft)
+        ? `*${matchedProduct.name} (${matchedProduct.unitLabel})*\nరిటైల్: *₹${matchedProduct.retailPrice}/బస్తా*\nహోల్‌సేల్ (${matchedProduct.wholesaleMinQty}+): *₹${matchedProduct.wholesalePrice}/బస్తా*\nస్టాక్: ${matchedProduct.stockQty} బస్తాలు\n\nఎన్ని బస్తాలు కావాలి?`
+        : `*${matchedProduct.name} (${matchedProduct.unitLabel})*\nRetail: *₹${matchedProduct.retailPrice}/bag*\nWholesale (${matchedProduct.wholesaleMinQty}+ bags): *₹${matchedProduct.wholesalePrice}/bag*\nIn stock: ${matchedProduct.stockQty} bags\n\nHow many bags do you need?`,
       buttons: [
-        { id: 'qty_1', title: '1 Bag' },
-        { id: 'qty_2', title: '2 Bags' },
-        { id: 'qty_5', title: '5 Bags (Wholesale)' },
+        { id: 'qty_1', title: isTelugu(draft) ? '1 బస్తా' : '1 Bag' },
+        { id: 'qty_2', title: isTelugu(draft) ? '2 బస్తాలు' : '2 Bags' },
+        { id: 'qty_5', title: isTelugu(draft) ? '5 బస్తాలు' : '5 Bags (Wholesale)' },
       ],
       engine: 'local-engine',
       sourceChannel: input.sourceChannel,
@@ -1216,19 +1317,25 @@ export async function processInboundMessage(
     return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
   }
 
-  // 3h. Greeting -> clean official Business Welcome with 3 tappable buttons!
+  // 3h. Greeting -> Branded Image Banner + Official Business Buttons!
   if (isGreeting(rawText)) {
+    const allOrders = await repo.listOrders(tenant.id);
+    const hasPrev = allOrders.some((o) => o.customerPhone === customer.phone);
+    const lang = draft.lang || 'en';
     const reply = await sendAndStoreReply({
       tenant,
       toPhone: customer.phone,
+      headerImageUrl: getWelcomeBannerUrl(),
       header: tenant.name,
-      content: `Namaskaram! 🌾\nFresh milled rice delivered across ${tenant.city}.\n\nTap a button below to browse rates or order in 20 seconds.`,
-      footer: `Free delivery on ${tenant.freeDeliveryMinBags}+ bags`,
-      buttons: [
-        { id: 'cmd_catalog', title: 'Rice Rates' },
-        { id: 'cmd_sample_order', title: 'Quick Order' },
-        { id: 'cmd_my_orders', title: 'My Orders' },
-      ],
+      content:
+        lang === 'te'
+          ? `నమస్కారం! 🙏 *${tenant.name}*\nతాజాగా మిల్లింగ్ చేసిన బియ్యం ${tenant.city} అంతటా డెలివరీ.\n\nకింది బటన్ నొక్కండి లేదా వాయిస్ నోట్ పంపండి!`
+          : `*${tenant.name}* · ${tenant.city} 🌾\nNamaskaram! Fresh milled rice delivered to your doorstep.\n\nTap a button below or send a Telugu / English voice note.`,
+      footer:
+        lang === 'te'
+          ? `${tenant.freeDeliveryMinBags}+ బస్తాలకు ఫ్రీ డెలివరీ`
+          : `Free delivery on ${tenant.freeDeliveryMinBags}+ bags`,
+      buttons: welcomeButtons(hasPrev, lang),
       engine: 'local-engine',
       sourceChannel: input.sourceChannel,
     });
