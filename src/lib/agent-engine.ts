@@ -9,6 +9,7 @@ import {
   calculateQuote,
   dispatchOrderWorkflow,
   formatCatalogText,
+  markDeliveredWorkflow,
   markPaidWorkflow,
   rejectOrderWorkflow,
   submitOrderAndAlertOwner,
@@ -215,6 +216,38 @@ function shortOrderButtonLabel(product: Product): string {
   return `Order ${clean}`.slice(0, 20);
 }
 
+const CART_EXPIRY_MS = 2 * 60 * 60 * 1000; // 2 hours
+const MAX_AI_CALLS_PER_HOUR = 20;
+const aiRateWindow = new Map<string, number[]>();
+
+function samePhoneDigits(a?: string | null, b?: string | null): boolean {
+  if (!a || !b) return false;
+  return a.replace(/[^\d]/g, '') === b.replace(/[^\d]/g, '');
+}
+
+function allowAiCall(phone: string): boolean {
+  const now = Date.now();
+  const recent = (aiRateWindow.get(phone) || []).filter((ts) => now - ts < 60 * 60 * 1000);
+  if (recent.length >= MAX_AI_CALLS_PER_HOUR) {
+    aiRateWindow.set(phone, recent);
+    return false;
+  }
+  recent.push(now);
+  aiRateWindow.set(phone, recent);
+  return true;
+}
+
+function stampDraft(draft: ConversationDraft): ConversationDraft {
+  return { ...draft, lastUpdatedAt: new Date().toISOString() };
+}
+
+function isDraftExpired(draft: ConversationDraft): boolean {
+  if (!draft.items?.length && !draft.pendingProductId) return false;
+  if (!draft.lastUpdatedAt) return false;
+  const ageMs = Date.now() - Date.parse(draft.lastUpdatedAt);
+  return Number.isFinite(ageMs) && ageMs > CART_EXPIRY_MS;
+}
+
 function homeButtons(hasPreviousOrder: boolean, lang: 'en' | 'te'): InteractiveButton[] {
   if (lang === 'te') {
     return [
@@ -222,7 +255,9 @@ function homeButtons(hasPreviousOrder: boolean, lang: 'en' | 'te'): InteractiveB
       hasPreviousOrder
         ? { id: 'cmd_reorder', title: 'మళ్ళీ ఆర్డర్' }
         : { id: 'cmd_my_orders', title: 'నా ఆర్డర్లు' },
-      { id: 'lang_en', title: 'English' },
+      hasPreviousOrder
+        ? { id: 'cmd_my_orders', title: 'నా ఆర్డర్లు' }
+        : { id: 'cmd_owner', title: 'ఓనర్ సహాయం' },
     ];
   }
   return [
@@ -230,7 +265,9 @@ function homeButtons(hasPreviousOrder: boolean, lang: 'en' | 'te'): InteractiveB
     hasPreviousOrder
       ? { id: 'cmd_reorder', title: 'Order Again' }
       : { id: 'cmd_my_orders', title: 'My Orders' },
-    { id: 'lang_te', title: 'తెలుగు' },
+    hasPreviousOrder
+      ? { id: 'cmd_my_orders', title: 'My Orders' }
+      : { id: 'cmd_owner', title: 'Talk to Owner' },
   ];
 }
 
@@ -394,11 +431,11 @@ async function advanceCartReply(params: {
 
   if (!next.deliveryArea && !next.deliveryLat) {
     next.stage = 'awaiting_area';
-    await repo.setDraft(tenant.id, phone, next);
+    await repo.setDraft(tenant.id, phone, stampDraft(next));
     const reply = await sendAndStoreReply({
       tenant,
       toPhone: phone,
-      content: `${prefix}${block}\n\nTap *Send location* below to drop your exact GPS pin (like Uber/Swiggy) — or type your full area & landmark.`,
+      content: `${prefix}${block}\n\nTap *Send location* below to drop your exact GPS pin (opens Google Maps for our driver) — or type your full area & landmark.`,
       requestLocation: true,
       engine: params.engine,
       sourceChannel,
@@ -408,7 +445,7 @@ async function advanceCartReply(params: {
 
   if (!next.paymentMethod) {
     next.stage = 'awaiting_payment';
-    await repo.setDraft(tenant.id, phone, next);
+    await repo.setDraft(tenant.id, phone, stampDraft(next));
     const reply = await sendAndStoreReply({
       tenant,
       toPhone: phone,
@@ -422,7 +459,7 @@ async function advanceCartReply(params: {
 
   next.stage = 'awaiting_confirm';
   next.awaitingConfirmation = true;
-  await repo.setDraft(tenant.id, phone, next);
+  await repo.setDraft(tenant.id, phone, stampDraft(next));
   const reply = await sendAndStoreReply({
     tenant,
     toPhone: phone,
@@ -740,6 +777,7 @@ STRICT RULES:
 4. Free delivery at ${tenant.freeDeliveryMinBags}+ bags (default ₹${tenant.defaultDeliveryFee} fee below).
 5. Always guide to the single next missing step (variety → qty → area → payment mode → confirm).
 6. For health/diet questions (e.g., sugar/diabetes, weight loss, elders), recommend the best matching rice from our catalog (usually Single Polish Brown Rice for lower GI) WITH its exact live retail & wholesale price, and add a short friendly note to follow doctor's advice.
+7. Stay STRICTLY on rice mill business topics (varieties, prices, stock, orders, delivery, payments). For unrelated off-topic chat (jokes, cricket, coding, politics), politely reply in 1 line that you only help with ${tenant.name} orders and rates.
 
 Catalog:
 ${products
@@ -875,8 +913,53 @@ export async function processInboundMessage(
   const tenant = await repo.getTenant(input.tenantId);
   if (!tenant) throw new Error(`Tenant not found: ${input.tenantId}`);
 
-  if (input.fromPhone === tenant.ownerPhone) {
+  if (samePhoneDigits(input.fromPhone, tenant.ownerPhone)) {
     return handleOwnerMessage(tenant, input);
+  }
+
+  if (tenant.driverPhone && samePhoneDigits(input.fromPhone, tenant.driverPhone)) {
+    const driverStarted = Date.now();
+    const dText = (input.text || '').trim();
+    await repo.addMessage(tenant.id, {
+      phone: tenant.driverPhone,
+      role: 'driver',
+      direction: 'inbound',
+      content: input.buttonId ? dText || input.buttonId : dText,
+      messageType: input.buttonId ? 'interactive' : 'text',
+    });
+    if (input.buttonId?.startsWith('delivered_')) {
+      const orderId = input.buttonId.replace('delivered_', '');
+      const delivered = await markDeliveredWorkflow(tenant, orderId);
+      const reply = await sendAndStoreReply({
+        tenant,
+        toPhone: tenant.driverPhone,
+        content: `✅ Marked *#${delivered.orderNumber}* as delivered! Customer & ${tenant.ownerName} notified.`,
+        engine: 'system',
+        sourceChannel: input.sourceChannel,
+      });
+      return {
+        latencyMs: Date.now() - driverStarted,
+        engine: 'local-engine',
+        replies: [reply],
+        ownerAlerts: [],
+        driverAlerts: [],
+        order: delivered,
+      };
+    }
+    const reply = await sendAndStoreReply({
+      tenant,
+      toPhone: tenant.driverPhone,
+      content: '🚚 Driver mode active. Tap *Delivered* on any dispatch card once bags are handed over.',
+      engine: 'system',
+      sourceChannel: input.sourceChannel,
+    });
+    return {
+      latencyMs: Date.now() - driverStarted,
+      engine: 'local-engine',
+      replies: [reply],
+      ownerAlerts: [],
+      driverAlerts: [],
+    };
   }
 
   const [products, customer, priorHistory] = await Promise.all([
@@ -926,6 +1009,11 @@ export async function processInboundMessage(
   });
 
   let draft = await repo.getDraft(tenant.id, customer.phone);
+  // Auto-expire unfinished carts after 2 hours so stale orders never stick around
+  if (isDraftExpired(draft)) {
+    draft = draft.lang ? { lang: draft.lang } : {};
+    await repo.setDraft(tenant.id, customer.phone, draft);
+  }
 
   // ── 0. Handle stickers / images politely ──────────────────────────────────
   if (rawText === '[sticker]' || rawText === '[image]') {
@@ -983,6 +1071,23 @@ export async function processInboundMessage(
       toPhone: customer.phone,
       content: 'Order cleared. Tap *Rice Rates* anytime to start a fresh order!',
       buttons: homeButtons(hasPrev, draft.lang || 'en'),
+      engine: 'local-engine',
+      sourceChannel: input.sourceChannel,
+    });
+    return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
+  }
+
+  // Dedicated clearly-labeled Language Chooser (not jammed into welcome buttons!)
+  if (/^\s*(language|lang|choose language|change language|భాష)\s*$/i.test(lower)) {
+    const reply = await sendAndStoreReply({
+      tenant,
+      toPhone: customer.phone,
+      header: 'Choose Language',
+      content: 'Please choose your preferred language:\nదయచేసి మీ భాషను ఎంచుకోండి:',
+      buttons: [
+        { id: 'lang_en', title: 'English' },
+        { id: 'lang_te', title: 'తెలుగు' },
+      ],
       engine: 'local-engine',
       sourceChannel: input.sourceChannel,
     });
@@ -1076,17 +1181,58 @@ export async function processInboundMessage(
     return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [posterMsg, reply], ownerAlerts: [], driverAlerts: [] };
   }
 
-  if (input.buttonId === 'cmd_my_orders') {
+  // Human handover ("Talk to Owner" button or call/complaint/discount request)
+  if (
+    input.buttonId === 'cmd_owner' ||
+    /(talk to owner|call me|owner phone|owner number|complaint|issue|manager|speak to|మాట్లాడాలి|కాల్ చేయండి)/i.test(
+      lower
+    )
+  ) {
+    const ownerNotice = `📞 *Customer callback requested*\n${customer.name} (${customer.phone})${rawText && input.buttonId !== 'cmd_owner' ? `\nMessage: "${rawText.slice(0, 120)}"` : ''}`;
+    const ownerAlert = await repo.addMessage(tenant.id, {
+      phone: tenant.ownerPhone,
+      role: 'agent',
+      direction: 'outbound',
+      content: ownerNotice,
+      messageType: 'text',
+      meta: { engine: 'system' },
+    });
+    if (input.sourceChannel === 'whatsapp') {
+      await sendWhatsAppCloudMessage({ to: tenant.ownerPhone, body: ownerNotice });
+    }
+    const reply = await sendAndStoreReply({
+      tenant,
+      toPhone: customer.phone,
+      content: isTelugu(draft)
+        ? `🙏 ${tenant.ownerName} గారికి తెలియజేశాము — త్వరలో కాల్ చేస్తారు.\nనేరుగా కాల్ చేయాలంటే: *${tenant.ownerPhone}*`
+        : `🙏 Notified *${tenant.ownerName}* — they'll reach out shortly.\nOr call directly: *${tenant.ownerPhone}*`,
+      buttons: homeButtons(false, draft.lang || 'en'),
+      engine: 'local-engine',
+      sourceChannel: input.sourceChannel,
+    });
+    return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [ownerAlert], driverAlerts: [] };
+  }
+
+  // Order status check ("My Orders" button OR "na order ekkada?" / "where is my order?")
+  if (
+    input.buttonId === 'cmd_my_orders' ||
+    /(where is my order|my order status|order ekkada|delivery eppudu|track order|track my|ఎక్కడ|ఆర్డర్ స్టేటస్)/i.test(
+      lower
+    )
+  ) {
     const allOrders = await repo.listOrders(tenant.id);
     const mine = allOrders.filter((o) => o.customerPhone === customer.phone).slice(0, 3);
     const content =
       mine.length > 0
         ? `📦 *Your Recent Orders*\n\n` +
           mine
-            .map(
-              (o) =>
-                `• *#${o.orderNumber}* — ₹${o.totalAmount.toLocaleString('en-IN')}\n  Status: *${o.status.replace(/_/g, ' ').toUpperCase()}* · ${o.paymentMethod.toUpperCase()} (${o.paymentStatus})`
-            )
+            .map((o) => {
+              const driverLine =
+                o.status === 'out_for_delivery' && tenant.driverPhone
+                  ? `\n  🚚 Driver: ${tenant.driverName || 'Tempo'} · ${tenant.driverPhone}`
+                  : '';
+              return `• *#${o.orderNumber}* — ₹${o.totalAmount.toLocaleString('en-IN')}\n  Status: *${o.status.replace(/_/g, ' ').toUpperCase()}* · ${o.paymentMethod.toUpperCase()} (${o.paymentStatus})${driverLine}`;
+            })
             .join('\n\n')
         : 'You have no orders yet. Tap *Rice Rates* to place your first order!';
     const reply = await sendAndStoreReply({
@@ -1503,8 +1649,8 @@ export async function processInboundMessage(
           : `*${tenant.name}*\nFresh milled rice delivered across ${tenant.city}.`,
       footer:
         lang === 'te'
-          ? `${tenant.freeDeliveryMinBags}+ బస్తాలకు ఫ్రీ డెలివరీ`
-          : `Free delivery on ${tenant.freeDeliveryMinBags}+ bags`,
+          ? `${tenant.freeDeliveryMinBags}+ బస్తాలకు ఫ్రీ · English కోసం "language"`
+          : `Free delivery ${tenant.freeDeliveryMinBags}+ bags · Reply "Telugu" for తెలుగు`,
       buttons: welcomeButtons(hasPrev, lang),
       engine: 'local-engine',
       sourceChannel: input.sourceChannel,
@@ -1512,8 +1658,8 @@ export async function processInboundMessage(
     return { latencyMs: Date.now() - started, engine: 'local-engine', replies: [reply], ownerAlerts: [], driverAlerts: [] };
   }
 
-  // 4. Free-form natural question -> Gemini 3.5 Flash Lite WITH real chat history + smart buttons!
-  if (isGeminiConfigured()) {
+  // 4. Free-form natural question -> Gemini 3.5 Flash Lite WITH hourly quota guard!
+  if (isGeminiConfigured() && allowAiCall(customer.phone)) {
     const aiRes = await runGeminiCustomerAgent(
       tenant,
       products,
@@ -1547,7 +1693,7 @@ export async function processInboundMessage(
   }
 
   // 4b. OpenRouter automatic fallback if Gemini is unconfigured or errored/rate-limited
-  if (isOpenRouterConfigured()) {
+  if (isOpenRouterConfigured() && allowAiCall(customer.phone)) {
     const orReply = await runOpenRouterCustomerFallback(
       tenant,
       products,

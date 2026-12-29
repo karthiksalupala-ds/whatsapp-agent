@@ -2,7 +2,7 @@ import { repo } from '@/db/repository';
 import { appConfig } from './config';
 import { signOrderToken } from './auth';
 import { buildUpiLink } from './utils';
-import { sendWhatsAppCloudMessage } from './whatsapp-cloud';
+import { sendWhatsAppCloudMessage, sendWhatsAppLocationPin } from './whatsapp-cloud';
 import { pushOrderToGoogleSheets } from './sheets-export';
 import type {
   ChatMessage,
@@ -443,43 +443,42 @@ export async function dispatchOrderWorkflow(params: {
 
   const itemList = updated.items.map((i) => `${i.qty}× ${i.productName} (${i.unitLabel})`).join(', ');
   let driverMessage: ChatMessage | null = null;
-
-  const viewToken = signOrderToken(updated.id, params.tenant.id, 'view');
-  const driverToken = signOrderToken(updated.id, params.tenant.id, 'driver');
-  const customerTrackUrl = `${appConfig.appUrl}/track/${updated.id}?tenantId=${encodeURIComponent(params.tenant.id)}&token=${viewToken}`;
-  const driverTrackUrl = `${appConfig.appUrl}/track/${updated.id}?tenantId=${encodeURIComponent(params.tenant.id)}&token=${driverToken}`;
+  const driverMaps =
+    updated.deliveryLat != null && updated.deliveryLng != null
+      ? `https://maps.google.com/?q=${updated.deliveryLat},${updated.deliveryLng}`
+      : null;
 
   if (params.tenant.driverPhone) {
-    const driverMaps =
-      updated.deliveryLat != null && updated.deliveryLng != null
-        ? `https://maps.google.com/?q=${updated.deliveryLat},${updated.deliveryLng}`
-        : null;
     const driverText = [
       `🚚 *Dispatch #${updated.orderNumber}*`,
       `Load: ${itemList}`,
-      `Drop: ${updated.customerName} (${updated.customerPhone})`,
-      `Area: ${updated.deliveryAddress || updated.deliveryArea || 'Hyderabad'}`,
+      `Customer: ${updated.customerName} (${updated.customerPhone})`,
+      `Drop: ${updated.deliveryAddress || updated.deliveryArea || params.tenant.city}`,
       driverMaps ? `Google Maps: ${driverMaps}` : null,
-      `Live Driver Panel: ${driverTrackUrl}`,
       updated.paymentStatus === 'unpaid'
-        ? `Collect: ₹${updated.totalAmount.toLocaleString('en-IN')} (${updated.paymentMethod.toUpperCase()})`
-        : 'Payment: ✅ ALREADY PAID',
+        ? `Collect: *₹${updated.totalAmount.toLocaleString('en-IN')}* (${updated.paymentMethod.toUpperCase()})`
+        : 'Payment: ✅ *ALREADY PAID*',
+      '',
+      'Tap *Delivered* below once bags are handed over:',
     ]
-      .filter(Boolean)
+      .filter((x) => x !== null)
       .join('\n');
+
+    const driverButtons = [{ id: `delivered_${updated.id}`, title: 'Delivered' }];
 
     driverMessage = await repo.addMessage(params.tenant.id, {
       phone: params.tenant.driverPhone,
       role: 'agent',
       direction: 'outbound',
       content: driverText,
-      messageType: 'text',
+      messageType: 'interactive',
       meta: {
         engine: 'system',
         orderId: updated.id,
         orderNumber: updated.orderNumber,
+        buttons: driverButtons,
         location:
-          updated.deliveryLat && updated.deliveryLng
+          updated.deliveryLat != null && updated.deliveryLng != null
             ? {
                 lat: updated.deliveryLat,
                 lng: updated.deliveryLng,
@@ -490,26 +489,62 @@ export async function dispatchOrderWorkflow(params: {
     });
 
     if (updated.sourceChannel === 'whatsapp') {
+      // 1) Native clickable WhatsApp map pin -> opens Google Maps directly!
+      if (updated.deliveryLat != null && updated.deliveryLng != null) {
+        await sendWhatsAppLocationPin({
+          to: params.tenant.driverPhone,
+          lat: updated.deliveryLat,
+          lng: updated.deliveryLng,
+          name: `${updated.customerName} (#${updated.orderNumber})`,
+          address: updated.deliveryAddress || updated.deliveryArea || params.tenant.city,
+        });
+      }
+      // 2) Short dispatch card with customer phone, COD/PAID status & Delivered button
       await sendWhatsAppCloudMessage({
         to: params.tenant.driverPhone,
         body: driverText,
+        buttons: driverButtons,
       });
     }
   }
+
+  const driverContactLine = params.tenant.driverName
+    ? `Driver: *${params.tenant.driverName}*${params.tenant.driverPhone ? ` · 📞 ${params.tenant.driverPhone}` : ''}`
+    : params.tenant.driverPhone
+      ? `Driver Phone: 📞 ${params.tenant.driverPhone}`
+      : null;
+
+  const customerText = [
+    `🚚 *Out for Delivery — #${updated.orderNumber}*`,
+    `Items: ${itemList}`,
+    driverContactLine,
+    'Est. arrival: *30–45 min*',
+    '',
+    'Please keep your phone reachable. Tap *My Orders* anytime to check status.',
+  ]
+    .filter(Boolean)
+    .join('\n');
 
   const customerMessage = await repo.addMessage(params.tenant.id, {
     phone: updated.customerPhone,
     role: 'agent',
     direction: 'outbound',
-    content: `🚚 *Out for Delivery!*\nOrder *#${updated.orderNumber}* (${itemList}) is on the way${params.tenant.driverName ? ` with ${params.tenant.driverName}` : ''}.\n\n📍 Track live on map:\n${customerTrackUrl}`,
-    messageType: 'text',
-    meta: { engine: 'system', orderId: updated.id, orderNumber: updated.orderNumber, driverNotified: Boolean(driverMessage) },
+    content: customerText,
+    messageType: 'interactive',
+    meta: {
+      engine: 'system',
+      orderId: updated.id,
+      orderNumber: updated.orderNumber,
+      driverNotified: Boolean(driverMessage),
+      buttons: [{ id: 'cmd_my_orders', title: 'My Orders' }],
+    },
   });
 
   if (updated.sourceChannel === 'whatsapp') {
     await sendWhatsAppCloudMessage({
       to: updated.customerPhone,
-      body: customerMessage.content,
+      body: customerText,
+      buttons: [{ id: 'cmd_my_orders', title: 'My Orders' }],
     });
   }
 
@@ -546,8 +581,18 @@ export async function markDeliveredWorkflow(tenant: Tenant, orderId: string): Pr
     messageType: 'text',
     meta: { engine: 'system', orderId: updated.id, orderNumber: updated.orderNumber },
   });
+  const ownerDeliveredText = `✅ *#${updated.orderNumber} Delivered* to ${updated.customerName} (${updated.deliveryArea || tenant.city})${tenant.driverName ? ` by ${tenant.driverName}` : ''}.`;
+  await repo.addMessage(tenant.id, {
+    phone: tenant.ownerPhone,
+    role: 'agent',
+    direction: 'outbound',
+    content: ownerDeliveredText,
+    messageType: 'text',
+    meta: { engine: 'system', orderId: updated.id, orderNumber: updated.orderNumber },
+  });
   if (existing.sourceChannel === 'whatsapp') {
     await sendWhatsAppCloudMessage({ to: updated.customerPhone, body: deliveredText });
+    await sendWhatsAppCloudMessage({ to: tenant.ownerPhone, body: ownerDeliveredText });
   }
   await repo.addEvent(
     tenant.id,

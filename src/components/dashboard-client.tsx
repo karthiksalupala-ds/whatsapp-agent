@@ -920,17 +920,17 @@ export function DashboardClient() {
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
                       <h2 className="text-[16px] font-semibold text-[#0F172A]">
-                        Live Hyderabad Delivery Map
+                        Hyderabad Dispatch Board
                       </h2>
                       <p className="text-[12.5px] text-[#64748B]">
-                        Real OpenStreetMap GPS pins from WhatsApp · zero Google Maps billing needed.
+                        Free OpenStreetMap drop pins from WhatsApp · tap Google Maps for turn-by-turn route.
                       </p>
                     </div>
                     <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#64748B]">
                       <span>🌾 Mill</span>
                       <span>⏳ Pending</span>
                       <span>📦 Approved</span>
-                      <span>📍 Dispatching</span>
+                      <span>📍 Out for Delivery</span>
                     </div>
                   </div>
                   <DeliveryMap
@@ -980,37 +980,45 @@ export function DashboardClient() {
                           <div className="mt-1 text-[12.5px] font-medium text-[#0F172A]">
                             {o.customerName}
                           </div>
+                          <div className="text-[11.5px] text-[#475569]">
+                            {o.customerPhone}
+                          </div>
                           <div className="text-[11.5px] text-[#64748B]">
                             {o.deliveryArea} · {formatINR(o.totalAmount)} ({o.paymentMethod.toUpperCase()})
                           </div>
                           <div className="mt-2.5 flex flex-wrap gap-1.5">
                             <a
-                              href={`/track/${o.id}?tenantId=${encodeURIComponent(snapshot.tenant.id)}&role=driver`}
+                              href={`https://www.google.com/maps/dir/?api=1&destination=${o.deliveryLat},${o.deliveryLng}`}
                               target="_blank"
                               rel="noopener noreferrer"
                               onClick={(e) => e.stopPropagation()}
                               className="inline-flex items-center gap-1 rounded-md bg-[#0E8A4D] px-2.5 py-1 text-[11px] font-medium text-white hover:bg-[#0B733F]"
                             >
-                              <Truck className="h-3 w-3" /> Driver Map
+                              <MapPin className="h-3 w-3" /> Google Maps <ExternalLink className="h-2.5 w-2.5" />
                             </a>
                             <a
-                              href={`/track/${o.id}?tenantId=${encodeURIComponent(snapshot.tenant.id)}`}
-                              target="_blank"
-                              rel="noopener noreferrer"
+                              href={`tel:${o.customerPhone}`}
                               onClick={(e) => e.stopPropagation()}
                               className="inline-flex items-center gap-1 rounded-md border border-[#E5EAF0] bg-white px-2.5 py-1 text-[11px] font-medium text-[#475569] hover:text-[#0F172A]"
                             >
-                              Customer View
+                              Call
                             </a>
-                            <a
-                              href={`https://www.google.com/maps/dir/?api=1&destination=${o.deliveryLat},${o.deliveryLng}`}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              onClick={(e) => e.stopPropagation()}
-                              className="inline-flex items-center gap-1 rounded-md border border-[#E5EAF0] bg-white px-2 py-1 text-[11px] font-medium text-[#475569] hover:text-[#0F172A]"
-                            >
-                              Maps <ExternalLink className="h-2.5 w-2.5" />
-                            </a>
+                            {o.status === 'out_for_delivery' && (
+                              <button
+                                type="button"
+                                onClick={async (e) => {
+                                  e.stopPropagation();
+                                  await fetch(
+                                    `/api/orders/${o.id}/deliver?tenantId=${encodeURIComponent(snapshot.tenant.id)}`,
+                                    { method: 'POST' }
+                                  );
+                                  fetchSnapshot(snapshot.tenant.id);
+                                }}
+                                className="inline-flex items-center gap-1 rounded-md border border-[#0E8A4D]/30 bg-[#E7F8EE] px-2.5 py-1 text-[11px] font-medium text-[#0E8A4D] hover:bg-[#D1F2E0]"
+                              >
+                                <CheckCircle2 className="h-3 w-3" /> Mark Delivered
+                              </button>
+                            )}
                           </div>
                         </div>
                       );
@@ -1142,14 +1150,32 @@ export function DashboardClient() {
                                 Mark Paid
                               </button>
                             )}
-                            <a
-                              href={`/track/${o.id}?tenantId=${encodeURIComponent(snapshot.tenant.id)}&role=driver`}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1 rounded-md border border-[#0E8A4D]/30 bg-[#E7F8EE] px-2.5 py-1 text-[11.5px] font-medium text-[#0E8A4D] hover:bg-[#D1F2E0]"
-                            >
-                              <MapPin className="h-3 w-3" /> Track
-                            </a>
+                            {o.status === 'out_for_delivery' && (
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={async () => {
+                                  await fetch(
+                                    `/api/orders/${o.id}/deliver?tenantId=${encodeURIComponent(snapshot.tenant.id)}`,
+                                    { method: 'POST' }
+                                  );
+                                  fetchSnapshot(snapshot.tenant.id);
+                                }}
+                                className="rounded-md bg-[#0E8A4D] px-2.5 py-1 text-[11.5px] font-medium text-white hover:bg-[#0B733F]"
+                              >
+                                Mark Delivered
+                              </button>
+                            )}
+                            {o.deliveryLat != null && o.deliveryLng != null && (
+                              <a
+                                href={`https://www.google.com/maps/dir/?api=1&destination=${o.deliveryLat},${o.deliveryLng}`}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 rounded-md border border-[#0E8A4D]/30 bg-[#E7F8EE] px-2.5 py-1 text-[11.5px] font-medium text-[#0E8A4D] hover:bg-[#D1F2E0]"
+                              >
+                                <MapPin className="h-3 w-3" /> Maps
+                              </a>
+                            )}
                             <a
                               href={`/api/orders/${o.id}/invoice?tenantId=${encodeURIComponent(snapshot.tenant.id)}`}
                               target="_blank"

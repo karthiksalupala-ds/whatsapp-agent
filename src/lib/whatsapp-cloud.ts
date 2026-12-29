@@ -145,6 +145,49 @@ export async function sendWhatsAppCloudMessage(params: {
   }
 }
 
+export async function sendWhatsAppLocationPin(params: {
+  to: string;
+  lat: number;
+  lng: number;
+  name: string;
+  address?: string;
+}): Promise<{ ok: boolean; skipped?: boolean; error?: string }> {
+  if (!isWhatsAppCloudConfigured()) return { ok: false, skipped: true };
+  const cleanTo = params.to.replace(/[^\d]/g, '');
+  if (DEMO_FAKE_PHONES.has(cleanTo)) return { ok: false, skipped: true };
+
+  const endpoint = `https://graph.facebook.com/${appConfig.whatsappApiVersion}/${appConfig.whatsappPhoneNumberId}/messages`;
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${appConfig.whatsappToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        messaging_product: 'whatsapp',
+        to: cleanTo,
+        type: 'location',
+        location: {
+          latitude: params.lat,
+          longitude: params.lng,
+          name: params.name.slice(0, 120),
+          address: (params.address || 'Hyderabad').slice(0, 200),
+        },
+      }),
+    });
+    if (!res.ok) {
+      const errText = await res.text();
+      console.error(`[KaryaFlow] Meta location send failed (${res.status}):`, errText);
+      return { ok: false, error: `Meta API ${res.status}: ${errText}` };
+    }
+    console.log(`[KaryaFlow] Meta location pin OK -> ${cleanTo}`);
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Network error' };
+  }
+}
+
 export async function sendWhatsAppTypingIndicator(messageId: string): Promise<void> {
   if (!isWhatsAppCloudConfigured() || !messageId) return;
   const endpoint = `https://graph.facebook.com/${appConfig.whatsappApiVersion}/${appConfig.whatsappPhoneNumberId}/messages`;
